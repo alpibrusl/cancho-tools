@@ -57,7 +57,7 @@ def build(programs, out, build_dir=None):
             target.write_text(baked(p.read_text(), programs) if p.name == "run.cho" else p.read_text())
             files.append(str(target))
         # The variant's authority is its own (its `exec("<dir>")` names the baked
-        # directory), so the embedded manifest is derived again, as manifest.py does.
+        # directory), so the embedded manifest is derived again, as dev/manifest does.
         import json
         schema = json.loads((ROOT / "schemas" / "run.v1.json").read_text())
         built = next(f for f in files if f.endswith("built.cho"))

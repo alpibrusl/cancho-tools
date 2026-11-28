@@ -92,7 +92,7 @@ operands (name, role, help, `...` for one or more), `output` (`document`
 or `stream`), summary and schema. At build time `scripts/mcp.py` turns that
 into `generated/mcp/tools.cho`: the `tools/list` result as one literal, and
 the table each call is checked against. `--check` fails when it differs
-from a fresh derivation, as `manifest.py --check` does for authority.
+from a fresh derivation, as `dev/manifest --check` does for authority.
 
 | `introspect` | input schema |
 |---|---|

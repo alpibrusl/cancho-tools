@@ -32,7 +32,7 @@ jobs:
 
       - name: Formatting
         working-directory: tools
-        run: cancho fmt --check contract tools tests generated server
+        run: cancho fmt --check contract tools tests generated server dev
 
       - name: Build every tool
         working-directory: tools
@@ -42,13 +42,21 @@ jobs:
         working-directory: tools
         run: cancho test
 
+      # The programs that keep the generated files true (they replaced scripts/manifest.py and
+      # scripts/package.py). A cancho program has no PATH, so each is given the compiler's path.
+      - name: Build the dev programs (dev/manifest, dev/package)
+        working-directory: tools
+        run: |
+          mkdir -p build/dev
+          for p in manifest package; do cancho build "dev/$p.cho" dev/lib/*.cho contract/*.cho --std -o "build/dev/$p"; done
+
       - name: Schemas are generated, not edited
         working-directory: tools
         run: python3 scripts/schemas.py --check
 
       - name: M6 -- the authority is the compiler's, embedded, within its ceiling
         working-directory: tools
-        run: python3 scripts/manifest.py --check
+        run: build/dev/manifest --cancho "$(command -v cancho)" --check
 
       - name: Two agents, one file -- the lost update and its refusal, and README.md is current
         working-directory: tools
@@ -56,7 +64,7 @@ jobs:
 
       - name: The published contract package matches contract/ (docs/next-tools.md section 5)
         working-directory: tools
-        run: python3 scripts/package.py --check
+        run: build/dev/package --cancho "$(command -v cancho)" --check
 
       - name: The MCP server's tool definitions are generated from introspect (docs/mcp.md)
         working-directory: tools

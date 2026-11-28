@@ -1,0 +1,274 @@
+edition 12;
+module dev.pyjson;
+
+import std.buffer;
+import std.json;
+import std.utf8;
+
+// `dev.pyjson` -- a parsed JSON document written back the way Python's `json.dumps` writes it with
+// `ensure_ascii=True` (its default), so that the files `dev/manifest` writes are byte for byte the files
+// `scripts/manifest.py` wrote: `pretty` is `json.dumps(v, indent=2)` and `compact` is
+// `json.dumps(v, separators=(",", ":"))`.
+//
+// What Python does and this does too: keys in their order, `": "` and `", "` only in the indented form, an
+// empty array `[]` and an empty object `{}` on one line, every string escaped with `\"`, `\\`, `\n`, `\r`,
+// `\t`, `\b`, `\f`, `\u00XX` for the other control bytes and `\uXXXX` (a surrogate pair above U+FFFF) for
+// DEL and every code point past ASCII, lowercase hex; an integer as its text, `-0` as `0`.
+//
+// What this refuses instead of guessing (an error code, never a different file): a number with a fraction
+// or an exponent (`err_float`: Python writes its own `repr` of the float, which is not reproduced here), a
+// string whose decoded bytes are not UTF-8 (`err_utf8`), and an object with a key twice (`err_duplicate`:
+// Python keeps the last value at the first key's place). None occurs in an authority report or a schema
+// of this repository.
+
+pub fn err_float() -> [] int {
+    return 1;
+}
+
+pub fn err_utf8() -> [] int {
+    return 2;
+}
+
+pub fn err_duplicate() -> [] int {
+    return 3;
+}
+
+pub fn message(code: int) -> [] &static [byte] {
+    if code == 1 {
+        return "a number with a fraction or an exponent (not written by this tool)";
+    }
+    if code == 2 {
+        return "a string that is not UTF-8";
+    }
+    if code == 3 {
+        return "an object with the same key twice";
+    }
+    return "no error";
+}
+
+fn hex_digit(n: int) -> [] byte {
+    if n < 10 {
+        return byte_of(48 + n);
+    }
+    return byte_of(87 + n);
+}
+
+// `\u` and four lowercase hex digits.
+fn put_u[&h](heap: &!h Heap, out: buffer.Buffer, unit: int) -> [heap] buffer.Buffer {
+    var b = buffer.append(heap, out, "\\u");
+    b = buffer.push(heap, b, hex_digit(unit >> 12 & 15));
+    b = buffer.push(heap, b, hex_digit(unit >> 8 & 15));
+    b = buffer.push(heap, b, hex_digit(unit >> 4 & 15));
+    return buffer.push(heap, b, hex_digit(unit & 15));
+}
+
+// A decoded string, quoted and escaped as Python's `ensure_ascii` encoder does. 0, or `err_utf8`.
+pub fn put_text[&h, &t](heap: &!h Heap, out: buffer.Buffer, text: &t [byte]) -> [heap] (buffer.Buffer, int) {
+    var b = buffer.push(heap, out, byte_of(34));
+    var at = 0;
+    var bad = 0;
+    while at < len(text) && bad == 0 {
+        match utf8.decode(text, at) {
+            utf8.Step::Code(point, width) => {
+                if point == 34 {
+                    b = buffer.append(heap, b, "\\\"");
+                } else if point == 92 {
+                    b = buffer.append(heap, b, "\\\\");
+                } else if point == 10 {
+                    b = buffer.append(heap, b, "\\n");
+                } else if point == 13 {
+                    b = buffer.append(heap, b, "\\r");
+                } else if point == 9 {
+                    b = buffer.append(heap, b, "\\t");
+                } else if point == 8 {
+                    b = buffer.append(heap, b, "\\b");
+                } else if point == 12 {
+                    b = buffer.append(heap, b, "\\f");
+                } else if point < 32 || point > 126 && point < 65536 {
+                    b = put_u(heap, b, point);
+                } else if point >= 65536 {
+                    let v = point - 65536;
+                    b = put_u(heap, b, 55296 + (v >> 10));
+                    b = put_u(heap, b, 56320 + (v & 1023));
+                } else {
+                    b = buffer.push(heap, b, byte_of(point));
+                }
+                at = at + width;
+            }
+            utf8.Step::Invalid(n) => {
+                bad = err_utf8();
+            }
+        }
+    }
+    return (buffer.push(heap, b, byte_of(34)), bad);
+}
+
+// The string at node `i`, decoded and written.
+fn put_string_node[&h, &s, &t](heap: &!h Heap, out: buffer.Buffer, src: &s [byte], tape: &t [int], i: int) -> [heap] (buffer.Buffer, int) {
+    if json.string_plain(tape, i) {
+        return put_text(heap, out, json.string_view(src, tape, i));
+    }
+    let n = json.string_length(src, tape, i);
+    let tmp = box_slice(heap, n + 1, byte_of(0));
+    var got = 0;
+    borrow mut tmp as &!w in {
+        got = json.string_into(src, tape, i, contents(w));
+    }
+    var result = buffer.empty(heap, 1);
+    var code = 0;
+    borrow tmp as &r in {
+        let all = contents(r);
+        buffer.drop(heap, result);
+        let (rb, rc) = put_text(heap, out, all[0..got]);
+        result = rb;
+        code = rc;
+    }
+    unbox_slice(heap, tmp);
+    return (result, code);
+}
+
+// Is a key of the object at node `obj` written twice? Keys are compared decoded only when plain; a key with an
+// escape is compared as written, which can miss a duplicate spelled two ways (none occurs here).
+fn has_duplicate[&s, &t](src: &s [byte], tape: &t [int], obj: int) -> [] bool {
+    let n = json.count(tape, obj);
+    var a = obj + 1;
+    var x = 0;
+    while x < n {
+        var b = json.skip(tape, a + 1);
+        var y = x + 1;
+        while y < n {
+            if bytes_equal(json.string_view(src, tape, a), json.string_view(src, tape, b)) {
+                return true;
+            }
+            b = json.skip(tape, b + 1);
+            y = y + 1;
+        }
+        a = json.skip(tape, a + 1);
+        x = x + 1;
+    }
+    return false;
+}
+
+fn bytes_equal[&a, &b](x: &a [byte], y: &b [byte]) -> [] bool {
+    if len(x) != len(y) {
+        return false;
+    }
+    var k = 0;
+    while k < len(x) {
+        if x[k] != y[k] {
+            return false;
+        }
+        k = k + 1;
+    }
+    return true;
+}
+
+// An integer's text as Python prints the int it parses to: the same, except `-0`.
+fn put_int_node[&h, &s, &t](heap: &!h Heap, out: buffer.Buffer, src: &s [byte], tape: &t [int], i: int) -> [heap] buffer.Buffer {
+    let text = src[tape[3 * i + 1]..tape[3 * i + 2]];
+    if len(text) == 2 && int_of(text[0]) == 45 && int_of(text[1]) == 48 {
+        return buffer.append(heap, out, "0");
+    }
+    return buffer.append(heap, out, text);
+}
+
+fn indent[&h](heap: &!h Heap, out: buffer.Buffer, level: int) -> [heap] buffer.Buffer {
+    var b = buffer.push(heap, out, byte_of(10));
+    var k = 0;
+    while k < level {
+        b = buffer.append(heap, b, "  ");
+        k = k + 1;
+    }
+    return b;
+}
+
+// Node `i` written into `out`: `level` is the depth for the indented form, -1 for the compact one.
+// Answers the buffer and 0 or an error code; on an error the buffer holds a prefix and is not the answer.
+pub fn put_node[&h, &s, &t](heap: &!h Heap, out: buffer.Buffer, src: &s [byte], tape: &t [int], i: int, level: int) -> [heap] (buffer.Buffer, int) {
+    let k = json.kind(tape, i);
+    if k == json.kind_null() {
+        return (buffer.append(heap, out, "null"), 0);
+    }
+    if k == json.kind_false() {
+        return (buffer.append(heap, out, "false"), 0);
+    }
+    if k == json.kind_true() {
+        return (buffer.append(heap, out, "true"), 0);
+    }
+    if k == json.kind_int() {
+        return (put_int_node(heap, out, src, tape, i), 0);
+    }
+    if k == json.kind_float() {
+        return (out, err_float());
+    }
+    if k == json.kind_string() {
+        return put_string_node(heap, out, src, tape, i);
+    }
+    let n = json.count(tape, i);
+    let object = k == json.kind_object();
+    if object && has_duplicate(src, tape, i) {
+        return (out, err_duplicate());
+    }
+    var b = out;
+    if object {
+        b = buffer.push(heap, b, byte_of(123));
+    } else {
+        b = buffer.push(heap, b, byte_of(91));
+    }
+    var j = i + 1;
+    var x = 0;
+    var bad = 0;
+    while x < n && bad == 0 {
+        if x > 0 {
+            b = buffer.push(heap, b, byte_of(44));
+        }
+        if level >= 0 {
+            b = indent(heap, b, level + 1);
+        }
+        var deeper = 0 - 1;
+        if level >= 0 {
+            deeper = level + 1;
+        }
+        if object {
+            let (kb, kc) = put_string_node(heap, b, src, tape, j);
+            b = kb;
+            bad = kc;
+            if level >= 0 {
+                b = buffer.append(heap, b, ": ");
+            } else {
+                b = buffer.push(heap, b, byte_of(58));
+            }
+            if bad == 0 {
+                let (vb, vc) = put_node(heap, b, src, tape, j + 1, deeper);
+                b = vb;
+                bad = vc;
+            }
+            j = json.skip(tape, j + 1);
+        } else {
+            let (vb, vc) = put_node(heap, b, src, tape, j, deeper);
+            b = vb;
+            bad = vc;
+            j = json.skip(tape, j);
+        }
+        x = x + 1;
+    }
+    if n > 0 && level >= 0 {
+        b = indent(heap, b, level);
+    }
+    if object {
+        b = buffer.push(heap, b, byte_of(125));
+    } else {
+        b = buffer.push(heap, b, byte_of(93));
+    }
+    return (b, bad);
+}
+
+// `json.dumps(v, indent=2)` of the document `src` (parsed into `tape`).
+pub fn pretty[&h, &s, &t](heap: &!h Heap, src: &s [byte], tape: &t [int]) -> [heap] (buffer.Buffer, int) {
+    return put_node(heap, buffer.empty(heap, len(src) + 64), src, tape, 0, 0);
+}
+
+// `json.dumps(v, separators=(",", ":"))` of the document, or of the node `i` of it.
+pub fn compact[&h, &s, &t](heap: &!h Heap, src: &s [byte], tape: &t [int], i: int) -> [heap] (buffer.Buffer, int) {
+    return put_node(heap, buffer.empty(heap, len(src) + 16), src, tape, i, 0 - 1);
+}

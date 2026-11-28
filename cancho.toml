@@ -5,7 +5,7 @@ cancho = "0.1.1"   # the compiler these sources were written for
 # One program per tool (D17): a program's authority is the union of what its
 # main reaches, so a multi-call binary would report every tool's row for every
 # invocation. `contract` is the shared package; `generated/<tool>` is the
-# manifest the build embeds (D12, scripts/manifest.py).
+# manifest the build embeds (D12, dev/manifest.cho).
 
 [[bin]]
 name = "seek"

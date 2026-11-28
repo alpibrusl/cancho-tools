@@ -1,0 +1,236 @@
+edition 12;
+module dev.package;
+
+import std.buffer;
+import std.bytes;
+import std.dirs;
+import std.io;
+import std.process;
+import dev.devio;
+
+// `dev/package` -- `contract/` as a package: the store a consumer pins (docs/next-tools.md section 5). It
+// replaces `scripts/package.py`.
+//
+// `cancho vcs publish --std --dir contract` writes one store per module, each under `.cancho-vcs/<module>`, and
+// the result is committed. A repository that builds on this contract names the modules it imports:
+//
+//     [dependencies.cli]
+//     git = "https://github.com/alpibrusl/cancho-tools"
+//     rev = "<a full commit hash>"
+//     path = ".cancho-vcs/toolbox.cli"
+//
+// The store is generated, not edited, and publishing is deterministic (the same sources write the same bytes),
+// so the committed store can be checked against the sources. `toolbox.built` is not here: each tool generates
+// its own.
+//
+//     build/dev/package --cancho /abs/path/to/cancho            # regenerate the store
+//     build/dev/package --cancho /abs/path/to/cancho --check    # change nothing; exit 1 on drift
+//
+// It runs in the repository's root. The fresh store is published into `.cancho-vcs.fresh` beside the committed
+// one (removed first if a run was stopped, and removed again after a check), and a regeneration renames it over
+// the old store once the old one is removed. Exit: 0 the store matches (or was written); 1 drift, or the compiler
+// or the file system failed; 2 bad usage.
+
+fn store() -> [] &static [byte] {
+    return ".cancho-vcs";
+}
+
+fn fresh() -> [] &static [byte] {
+    return ".cancho-vcs.fresh";
+}
+
+fn fail[&i, &a](io: &!i Io, text: &a [byte]) -> [err_write] int {
+    io.error_all(io, "package: ");
+    io.error_all(io, text);
+    io.error_all(io, "\n");
+    return 1;
+}
+
+// Publish `contract/` into `.cancho-vcs.fresh`. 0, or 1 after a line on standard error.
+fn publish[&h, &x, &c, &d, &i, &p](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, root: &d Dir, io: &!i Io, program: &p [byte]) -> [heap, dir_read, dir_write, exec(""), clock, poll, err_write] int {
+    if devio.remove_tree(heap, root, fresh()) != 0 {
+        return fail(io, "cannot remove .cancho-vcs.fresh, left by an earlier run");
+    }
+    var argv = process.argv(heap, 128);
+    let (a1, e1) = process.add(heap, argv, "vcs");
+    let (a2, e2) = process.add(heap, a1, "publish");
+    let (a3, e3) = process.add(heap, a2, "--std");
+    let (a4, e4) = process.add(heap, a3, "--store");
+    let (a5, e5) = process.add(heap, a4, fresh());
+    let (a6, e6) = process.add(heap, a5, "--dir");
+    let (a7, e7) = process.add(heap, a6, "contract");
+    var status = 0;
+    borrow a7 as &ab in {
+        let (out, err, ran) = devio.run(heap, exec, clock, root, program, process.list(ab));
+        if ran.code != 0 {
+            io.error_all(io, "package: publish refused:\n");
+            borrow out as &ob in {
+                io.error_all(io, buffer.bytes(ob));
+            }
+            borrow err as &eb in {
+                io.error_all(io, buffer.bytes(eb));
+            }
+            status = 1;
+        }
+        buffer.drop(heap, out);
+        buffer.drop(heap, err);
+    }
+    process.drop(heap, a7);
+    if status != 0 {
+        devio.remove_tree(heap, root, fresh());
+    }
+    return status;
+}
+
+// Do `.cancho-vcs` and `.cancho-vcs.fresh` hold the same tree? False when either cannot be opened.
+fn matches[&h, &d](heap: &!h Heap, root: &d Dir) -> [heap, dir_read, file_read] bool {
+    var same = false;
+    match dirs.enter(root, store()) {
+        DirOpened::Ok(s) => {
+            var sh = s;
+            match dirs.enter(root, fresh()) {
+                DirOpened::Ok(f) => {
+                    var fh = f;
+                    borrow sh as &a in {
+                        borrow fh as &b in {
+                            same = devio.same_tree(heap, b, a);
+                        }
+                    }
+                    dir_close(fh);
+                }
+                DirOpened::Failed(errno) => {
+                }
+            }
+            dir_close(sh);
+        }
+        DirOpened::Failed(errno) => {
+        }
+    }
+    return same;
+}
+
+// How many entries `.cancho-vcs` holds (its modules), or -1.
+fn modules[&h, &d](heap: &!h Heap, root: &d Dir) -> [heap, dir_read] int {
+    var n = 0 - 1;
+    match dirs.enter(root, store()) {
+        DirOpened::Ok(s) => {
+            var sh = s;
+            borrow sh as &a in {
+                let names = dirs.list(heap, a, 100000);
+                borrow names as &nb in {
+                    n = dirs.count(nb);
+                }
+                dirs.drop(heap, names);
+            }
+            dir_close(sh);
+        }
+        DirOpened::Failed(errno) => {
+        }
+    }
+    return n;
+}
+
+fn usage[&i](io: &!i Io) -> [err_write] int {
+    io.error_all(io, "usage: package --cancho /abs/path/to/cancho [--check]   (run in the repository's root)\n");
+    return 2;
+}
+
+fn work[&h, &x, &c, &d, &i, &p](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, root: &d Dir, io: &!i Io, program: &p [byte], check: bool) -> [heap, dir_read, dir_write, file_read, exec(""), clock, poll, io_write, err_write] int {
+    if publish(heap, exec, clock, root, io, program) != 0 {
+        return 1;
+    }
+    if check {
+        let same = matches(heap, root);
+        devio.remove_tree(heap, root, fresh());
+        if same == false {
+            return fail(io, ".cancho-vcs is not what `vcs publish --dir contract` writes; run build/dev/package");
+        }
+        io.write_all(io, "package: .cancho-vcs matches contract/\n");
+        return 0;
+    }
+    if devio.remove_tree(heap, root, store()) != 0 {
+        devio.remove_tree(heap, root, fresh());
+        return fail(io, "cannot remove the old .cancho-vcs");
+    }
+    match dir_rename(root, fresh(), store()) {
+        Done::Ok(n) => {
+        }
+        Done::Failed(errno) => {
+            return fail(io, "cannot rename .cancho-vcs.fresh to .cancho-vcs");
+        }
+    }
+    io.write_all(io, "package: wrote .cancho-vcs (");
+    io.print_nat(io, modules(heap, root));
+    io.write_all(io, " modules)\n");
+    return 0;
+}
+
+fn body[&h, &g, &f, &x, &c, &i](heap: &!h Heap, args: &g Args, fs: &f Fs(""), exec: &x Exec(""), clock: &c Clock, io: &!i Io) -> [heap, args, fs_read(""), dir_read, dir_write, file_read, exec(""), clock, poll, io_write, err_write] int {
+    var check = false;
+    var at = 0 - 1;
+    var bad = false;
+    var k = 1;
+    while k < arg_count(args) {
+        if bytes.equal(arg(args, k), "--check") && check == false {
+            check = true;
+        } else if bytes.equal(arg(args, k), "--cancho") && at < 0 && k + 1 < arg_count(args) {
+            at = k + 1;
+            k = k + 1;
+        } else {
+            bad = true;
+        }
+        k = k + 1;
+    }
+    if bad || at < 0 || len(arg(args, at)) == 0 || int_of(arg(args, at)[0]) != 47 {
+        return usage(io);
+    }
+    var status = 1;
+    match open_dir(fs, ".") {
+        DirOpened::Failed(errno) => {
+            fail(io, "the working directory cannot be opened");
+        }
+        DirOpened::Ok(d) => {
+            var held = d;
+            borrow held as &root in {
+                status = work(heap, exec, clock, root, io, arg(args, at), check);
+            }
+            dir_close(held);
+        }
+    }
+    return status;
+}
+
+fn main(world: World) -> [] int {
+    let Split { io, ffi, fs, heap, args, out, ports, clock, signals, exec, tty, camera, mic, speaker } = split(world);
+    // No foreign code, no network, no signals, no devices. The file system beneath the working directory, the
+    // compiler as a program, and a clock for its deadline.
+    release(ffi);
+    release(out);
+    release(ports);
+    release(signals);
+    release(tty);
+    release(camera);
+    release(mic);
+    release(speaker);
+    var status = 0;
+    borrow mut heap as &!h in {
+        borrow args as &g in {
+            borrow fs as &f in {
+                borrow exec as &x in {
+                    borrow clock as &c in {
+                        borrow mut io as &!i in {
+                            status = body(h, g, f, x, c, i);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    release(heap);
+    release(args);
+    release(fs);
+    release(exec);
+    release(clock);
+    release(io);
+    return status;
+}

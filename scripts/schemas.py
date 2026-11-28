@@ -4,7 +4,7 @@
 The schemas are generated so that the parts every tool shares -- the
 envelope, the error object, the repair kinds, `text_or_bytes` -- are written
 once, here, and each tool's file is self-contained (it is embedded in the
-tool's binary by scripts/manifest.py and printed by `introspect`).
+tool's binary by dev/manifest.cho and printed by `introspect`).
 
 Every object is `additionalProperties: false` except an error's `detail`,
 which is rule-specific data (cancho docs/agent-toolbox.md D3, D5).

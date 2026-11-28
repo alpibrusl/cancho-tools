@@ -1,0 +1,335 @@
+edition 12;
+module dev.devio;
+
+import std.buffer;
+import std.bytes;
+import std.dirs;
+import std.process;
+import toolbox.atomic;
+
+// `dev.devio` -- what the programs in `dev/` do to the repository and to the compiler: read a file, write one
+// (making its directories), run the compiler and keep what it printed, and the three things `dev/package`
+// does to a directory tree (compare two, remove one). Everything is beneath a `Dir` the program opened once,
+// the repository's root, so no path leaves it and no link is followed.
+
+// The most bytes a file this reads may hold, and the most a run of the compiler may print on each stream.
+pub fn most_bytes() -> [] int {
+    return 16777216;
+}
+
+// The deadline of one run of the compiler, in milliseconds.
+pub fn deadline() -> [] int {
+    return 600000;
+}
+
+// The whole of `path` beneath `root`: the bytes and an errno (0 for none; 27, `EFBIG`, past `most_bytes`).
+pub fn read_file[&h, &d, &p](heap: &!h Heap, root: &d Dir, path: &p [byte]) -> [heap, dir_read, file_read] (buffer.Buffer, int) {
+    let (data, errno, too_big) = atomic.read_all(heap, dirs.open_file(root, path), most_bytes(), buffer.empty(heap, 4096));
+    if errno == 0 && too_big {
+        return (data, 27);
+    }
+    return (data, errno);
+}
+
+// Make `path` beneath `dir`, one component at a time, a component that is there already being fine (the mode is
+// 0777 under the umask, as Python's `mkdir`). 0 or an errno.
+pub fn make_dirs[&d, &p](dir: &d Dir, path: &p [byte]) -> [dir_read, dir_write] int {
+    if len(path) == 0 {
+        return 0;
+    }
+    let k = bytes.find(path, "/");
+    var first = path;
+    if k >= 0 {
+        first = path[0..k];
+    }
+    match dir_mkdir(dir, first, 511) {
+        Done::Ok(n) => {
+        }
+        Done::Failed(errno) => {
+            if errno != 17 {
+                return errno;
+            }
+        }
+    }
+    if k < 0 {
+        return 0;
+    }
+    var status = 0;
+    match dirs.enter(dir, first) {
+        DirOpened::Ok(sub) => {
+            var held = sub;
+            borrow held as &s in {
+                status = make_dirs(s, path[k + 1..len(path)]);
+            }
+            dir_close(held);
+        }
+        DirOpened::Failed(errno) => {
+            status = errno;
+        }
+    }
+    return status;
+}
+
+// The position of the last `/` of `path`, or -1.
+fn last_slash[&p](path: &p [byte]) -> [] int {
+    var k = len(path) - 1;
+    while k >= 0 {
+        if int_of(path[k]) == 47 {
+            return k;
+        }
+        k = k - 1;
+    }
+    return 0 - 1;
+}
+
+// Replace `name` beneath `dir` with `data`, atomically (`toolbox.atomic`'s sibling temporary and rename).
+fn write_in[&h, &d, &n, &x](heap: &!h Heap, dir: &d Dir, name: &n [byte], data: &x [byte]) -> [heap, dir_write, file_write] int {
+    let hex = atomic.sha256_hex(heap, data);
+    var errno = 0;
+    borrow hex as &hb in {
+        let temp = atomic.temp_path(heap, name, buffer.bytes(hb));
+        borrow temp as &tb in {
+            let (e, step) = atomic.replace(dir, name, buffer.bytes(tb), data);
+            errno = e;
+        }
+        buffer.drop(heap, temp);
+    }
+    buffer.drop(heap, hex);
+    return errno;
+}
+
+// Write `data` as the whole of `path` beneath `root`, making the directories it is in. 0 or an errno.
+pub fn write_file[&h, &d, &p, &x](heap: &!h Heap, root: &d Dir, path: &p [byte], data: &x [byte]) -> [heap, dir_read, dir_write, file_write] int {
+    let k = last_slash(path);
+    if k < 0 {
+        return write_in(heap, root, path, data);
+    }
+    let made = make_dirs(root, path[0..k]);
+    if made != 0 {
+        return made;
+    }
+    var status = 0;
+    match dirs.enter(root, path[0..k]) {
+        DirOpened::Ok(sub) => {
+            var held = sub;
+            borrow held as &s in {
+                status = write_in(heap, s, path[k + 1..len(path)], data);
+            }
+            dir_close(held);
+        }
+        DirOpened::Failed(errno) => {
+            status = errno;
+        }
+    }
+    return status;
+}
+
+// How a run of the compiler ended: `code` is its exit status, or -1 when it could not be started, -2 when it was
+// killed (a signal, the deadline, or more output than `most_bytes`).
+pub struct Ran {
+    code: int,
+}
+
+// Run the compiler `program` (an absolute path) with `argv` (`std.process` entries), its working directory
+// `root`, an empty environment and nothing on its standard input. Answers what it wrote to standard output, to
+// standard error, and how it ended.
+pub fn run[&h, &x, &c, &d, &p, &a](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, root: &d Dir, program: &p [byte], argv: &a [byte]) -> [heap, exec(""), clock, poll] (buffer.Buffer, buffer.Buffer, Ran) {
+    match process.channels_with_errors() {
+        process.ChannelsWithErrors::Failed(errno) => {
+            return (buffer.empty(heap, 1), buffer.empty(heap, 1), Ran { code: 0 - 1 });
+        }
+        process.ChannelsWithErrors::Ok(to_child, child_in, from_child, child_out, from_errors, child_errors) => {
+            match exec_spawn_in(exec, root, program, argv, "", Stdio::Pipe(child_in), Stdio::Pipe(child_out), Stdio::Pipe(child_errors)) {
+                Spawned::Failed(errno) => {
+                    pipe_close(to_child);
+                    pipe_close(from_child);
+                    pipe_close(from_errors);
+                    return (buffer.empty(heap, 1), buffer.empty(heap, 1), Ran { code: 0 - 1 });
+                }
+                Spawned::Ok(child) => {
+                    let (out, err, ran) = process.capture_both(heap, clock, child, to_child, from_child, from_errors, "", most_bytes(), most_bytes(), deadline());
+                    var code = 0 - 2;
+                    match ran {
+                        process.Ran::Code(n) => {
+                            code = n;
+                        }
+                        process.Ran::Signaled(n) => {
+                        }
+                        process.Ran::TimedOut => {
+                        }
+                        process.Ran::TooMuch => {
+                        }
+                        process.Ran::Failed(n) => {
+                            code = 0 - 1;
+                        }
+                    }
+                    return (out, err, Ran { code: code });
+                }
+            }
+        }
+    }
+}
+
+// Is entry `i` of `names` a directory? A kind the listing could not tell (`kind_unknown`) is asked of the
+// directory itself.
+fn is_directory[&d, &n](dir: &d Dir, names: &n dirs.Names, i: int) -> [dir_read] bool {
+    let k = dirs.kind(names, i);
+    if k == dirs.kind_directory() {
+        return true;
+    }
+    if k != dirs.kind_unknown() {
+        return false;
+    }
+    match dirs.enter(dir, dirs.name(names, i)) {
+        DirOpened::Ok(sub) => {
+            dir_close(sub);
+            return true;
+        }
+        DirOpened::Failed(errno) => {
+            return false;
+        }
+    }
+}
+
+// The most entries one directory of a tree may hold.
+fn most_entries() -> [] int {
+    return 100000;
+}
+
+// Remove everything beneath `dir`, leaving it empty. 0 or an errno.
+fn empty_out[&h, &d](heap: &!h Heap, dir: &d Dir) -> [heap, dir_read, dir_write] int {
+    let names = dirs.list(heap, dir, most_entries());
+    var status = 0;
+    borrow names as &nb in {
+        if dirs.failed(nb) != 0 || dirs.truncated(nb) {
+            status = dirs.failed(nb);
+            if status == 0 {
+                status = 7;
+            }
+        }
+        var i = 0;
+        while i < dirs.count(nb) && status == 0 {
+            let name = dirs.name(nb, i);
+            if is_directory(dir, nb, i) {
+                status = remove_tree(heap, dir, name);
+            } else {
+                match dir_remove(dir, name) {
+                    Done::Ok(n) => {
+                    }
+                    Done::Failed(errno) => {
+                        status = errno;
+                    }
+                }
+            }
+            i = i + 1;
+        }
+    }
+    dirs.drop(heap, names);
+    return status;
+}
+
+// Remove the directory `name` beneath `dir` and everything in it; one that is not there is fine. 0 or an errno.
+pub fn remove_tree[&h, &d, &n](heap: &!h Heap, dir: &d Dir, name: &n [byte]) -> [heap, dir_read, dir_write] int {
+    var status = 0;
+    match dirs.enter(dir, name) {
+        DirOpened::Ok(sub) => {
+            var held = sub;
+            borrow held as &s in {
+                status = empty_out(heap, s);
+            }
+            dir_close(held);
+        }
+        DirOpened::Failed(errno) => {
+            if errno == 2 {
+                return 0;
+            }
+            return errno;
+        }
+    }
+    if status != 0 {
+        return status;
+    }
+    match dir_rmdir(dir, name) {
+        Done::Ok(n) => {
+            return 0;
+        }
+        Done::Failed(errno) => {
+            return errno;
+        }
+    }
+}
+
+// Do two files hold the same bytes?
+fn same_file[&h, &a, &b, &n](heap: &!h Heap, left: &a Dir, right: &b Dir, name: &n [byte]) -> [heap, dir_read, file_read] bool {
+    let (x, xe) = read_file(heap, left, name);
+    let (y, ye) = read_file(heap, right, name);
+    var same = false;
+    borrow x as &xb in {
+        borrow y as &yb in {
+            same = xe == 0 && ye == 0 && bytes.equal(buffer.bytes(xb), buffer.bytes(yb));
+        }
+    }
+    buffer.drop(heap, x);
+    buffer.drop(heap, y);
+    return same;
+}
+
+// Do the directories `left` and `right` hold the same names, each a directory in both or a file in both, the
+// files the same bytes and the directories the same trees? A link or anything else is a difference.
+pub fn same_tree[&h, &a, &b](heap: &!h Heap, left: &a Dir, right: &b Dir) -> [heap, dir_read, file_read] bool {
+    let ln = dirs.list(heap, left, most_entries());
+    let rn = dirs.list(heap, right, most_entries());
+    var same = true;
+    borrow ln as &l in {
+        borrow rn as &r in {
+            if dirs.failed(l) != 0 || dirs.failed(r) != 0 || dirs.truncated(l) || dirs.truncated(r) || dirs.count(l) != dirs.count(r) {
+                same = false;
+            }
+            var i = 0;
+            while same && i < dirs.count(l) {
+                let name = dirs.name(l, i);
+                let ld = is_directory(left, l, i);
+                let rd = is_directory(right, r, i);
+                if bytes.equal(name, dirs.name(r, i)) == false || ld != rd {
+                    same = false;
+                } else if ld {
+                    same = same_subtree(heap, left, right, name);
+                } else if dirs.kind(l, i) == dirs.kind_link() || dirs.kind(r, i) == dirs.kind_link() || dirs.kind(l, i) == dirs.kind_other() || dirs.kind(r, i) == dirs.kind_other() {
+                    same = false;
+                } else {
+                    same = same_file(heap, left, right, name);
+                }
+                i = i + 1;
+            }
+        }
+    }
+    dirs.drop(heap, ln);
+    dirs.drop(heap, rn);
+    return same;
+}
+
+fn same_subtree[&h, &a, &b, &n](heap: &!h Heap, left: &a Dir, right: &b Dir, name: &n [byte]) -> [heap, dir_read, file_read] bool {
+    var same = false;
+    match dirs.enter(left, name) {
+        DirOpened::Ok(ls) => {
+            var lh = ls;
+            match dirs.enter(right, name) {
+                DirOpened::Ok(rs) => {
+                    var rh = rs;
+                    borrow lh as &l in {
+                        borrow rh as &r in {
+                            same = same_tree(heap, l, r);
+                        }
+                    }
+                    dir_close(rh);
+                }
+                DirOpened::Failed(errno) => {
+                }
+            }
+            dir_close(lh);
+        }
+        DirOpened::Failed(errno) => {
+        }
+    }
+    return same;
+}

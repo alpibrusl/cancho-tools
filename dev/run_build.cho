@@ -1,0 +1,196 @@
+edition 12;
+module dev.run_build;
+
+import std.buffer;
+import std.bytes;
+import std.dirs;
+import std.io;
+import std.json;
+import dev.bake;
+import dev.devio;
+import dev.devtool;
+
+// `dev/run_build` -- build `run` for one deployment, the programs directory baked in. It replaces
+// `scripts/run_build.py`.
+//
+//     build/dev/run_build --cancho /abs/path/to/cancho --programs /opt/agent/programs --out build/run-agent
+//
+// `run` starts only programs found in one directory, and that directory is the allow-list. `narrow` takes a
+// literal (cancho docs/processes.md section 7.1), so the directory is in the source: this replaces it
+// everywhere it appears in `run.cho` (`programs()`, `main`'s `narrow`, and every `Exec(...)` and `exec(...)` in
+// the signatures) in a scratch copy and builds that, the way `dev/variant` bakes a root (D14) and `dev/mcp` bakes
+// the server's directory. The variant's authority is derived like any other: its row says `exec("<dir>")`,
+// which is what a supervisor reads before granting it. The committed source says /opt/cancho-tools/programs,
+// which is what `cancho build` builds and what the manifest records; tools.toml's `[run]` ceiling names it.
+//
+// The scratch copy is `.<out's name>.src/` beside `--out`, removed when the build ends. Run in the repository's
+// root. Exit: 0 built; 1 refused (a line on standard error says why); 2 bad usage.
+
+fn usage[&i](io: &!i Io) -> [err_write] int {
+    io.error_all(io, "usage: run_build --cancho /abs/path/to/cancho --programs DIR --out FILE   (run in the repository's root)\n");
+    return 2;
+}
+
+// Is `d` a directory run may be given: absolute, normalised, not `/`, and nothing a literal cannot hold?
+fn valid[&d](d: &d [byte]) -> [] bool {
+    return devtool.normal_absolute(d, false) && bytes.equal(d, "/") == false && bytes.find(d, "\"") < 0 && bytes.find(d, "\\") < 0 && bytes.find(d, "\n") < 0;
+}
+
+// The scratch directory's name beside `out`.
+fn scratch_name[&h, &o](heap: &!h Heap, out: &o [byte]) -> [heap] buffer.Buffer {
+    var b = buffer.append(heap, buffer.empty(heap, 64), ".");
+    b = buffer.append(heap, b, devtool.base_name(out));
+    return buffer.append(heap, b, ".src");
+}
+
+// The project is read: bake `run` into the scratch directory beside `out`, then remove it.
+fn baked[&h, &f, &x, &c, &d, &i, &p, &s, &t, &v, &o](heap: &!h Heap, fs: &f Fs(""), exec: &x Exec(""), clock: &c Clock, root: &d Dir, io: &!i Io, program: &p [byte], psrc: &s [byte], ptape: &t [int], programs: &v [byte], out: &o [byte]) -> [heap, fs_read(""), dir_read, dir_write, file_read, file_write, exec(""), clock, poll, io_write, err_write] int {
+    let entry = devtool.bin_entry(psrc, ptape, "run");
+    if entry < 0 {
+        devtool.exit_line(io, "run_build: cancho.toml has no [[bin]] named run");
+        return 1;
+    }
+    var parent = devtool.dir_name(out);
+    if len(parent) == 0 {
+        parent = ".";
+    }
+    let name = scratch_name(heap, out);
+    var status = 1;
+    match open_dir(fs, parent) {
+        DirOpened::Failed(errno) => {
+            devtool.err_line(io, "run_build", parent, ": the directory of --out cannot be opened");
+        }
+        DirOpened::Ok(d) => {
+            var held = d;
+            borrow held as &pd in {
+                borrow name as &nb in {
+                    devio.remove_tree(heap, pd, buffer.bytes(nb));
+                    let made = devio.make_dirs(pd, buffer.bytes(nb));
+                    match dirs.enter(pd, buffer.bytes(nb)) {
+                        DirOpened::Failed(errno) => {
+                            devtool.err_line(io, "run_build", buffer.bytes(nb), ": the scratch directory cannot be made");
+                        }
+                        DirOpened::Ok(sd) => {
+                            var scratch = sd;
+                            var spath = buffer.empty(heap, 64);
+                            if len(devtool.dir_name(out)) > 0 {
+                                spath = buffer.append(heap, spath, devtool.dir_name(out));
+                                spath = buffer.push(heap, spath, byte_of(47));
+                            }
+                            spath = buffer.append(heap, spath, buffer.bytes(nb));
+                            borrow scratch as &sdir in {
+                                borrow spath as &spb in {
+                                    let (first, result) = bake.bake(heap, exec, clock, root, io, program, psrc, ptape, entry, "run", bake.mode_run_build(), programs, sdir, buffer.bytes(spb), out, "run_build");
+                                    buffer.drop(heap, first);
+                                    if result.built {
+                                        io.write_all(io, "built ");
+                                        io.write_all(io, out);
+                                        io.write_all(io, " (programs: ");
+                                        io.write_all(io, programs);
+                                        io.write_all(io, ")\n");
+                                        status = 0;
+                                    }
+                                }
+                            }
+                            buffer.drop(heap, spath);
+                            dir_close(scratch);
+                        }
+                    }
+                    devio.remove_tree(heap, pd, buffer.bytes(nb));
+                }
+            }
+            dir_close(held);
+        }
+    }
+    buffer.drop(heap, name);
+    return status;
+}
+
+fn body[&h, &g, &f, &x, &c, &i](heap: &!h Heap, args: &g Args, fs: &f Fs(""), exec: &x Exec(""), clock: &c Clock, io: &!i Io) -> [heap, args, fs_read(""), dir_read, dir_write, file_read, file_write, exec(""), clock, poll, io_write, err_write] int {
+    var cancho = 0 - 1;
+    var programs = 0 - 1;
+    var out = 0 - 1;
+    var bad = false;
+    var k = 1;
+    while k < arg_count(args) {
+        let a = arg(args, k);
+        if k + 1 < arg_count(args) && bytes.equal(a, "--cancho") && cancho < 0 {
+            cancho = k + 1;
+        } else if k + 1 < arg_count(args) && bytes.equal(a, "--programs") && programs < 0 {
+            programs = k + 1;
+        } else if k + 1 < arg_count(args) && bytes.equal(a, "--out") && out < 0 {
+            out = k + 1;
+        } else {
+            bad = true;
+        }
+        k = k + 2;
+    }
+    if bad || cancho < 0 || programs < 0 || out < 0 || len(arg(args, cancho)) == 0 || int_of(arg(args, cancho)[0]) != 47 || len(arg(args, out)) == 0 {
+        return usage(io);
+    }
+    if valid(arg(args, programs)) == false {
+        devtool.exit_line(io, "run_build: --programs must be an absolute, normalised directory other than /");
+        return 1;
+    }
+    var status = 1;
+    match open_dir(fs, ".") {
+        DirOpened::Failed(errno) => {
+            devtool.err_line(io, "run_build", ".", ": the working directory cannot be opened");
+        }
+        DirOpened::Ok(d) => {
+            var held = d;
+            borrow held as &root in {
+                let (proj, pok) = devtool.toml_file(heap, root, io, "run_build", "cancho.toml");
+                if pok {
+                    borrow proj as &pb in {
+                        let (tape, parsed) = devtool.tape_of(heap, buffer.bytes(pb));
+                        borrow tape as &t in {
+                            if parsed {
+                                status = baked(heap, fs, exec, clock, root, io, arg(args, cancho), buffer.bytes(pb), contents(t), arg(args, programs), arg(args, out));
+                            }
+                        }
+                        unbox_slice(heap, tape);
+                    }
+                }
+                buffer.drop(heap, proj);
+            }
+            dir_close(held);
+        }
+    }
+    return status;
+}
+
+fn main(world: World) -> [] int {
+    let Split { io, ffi, fs, heap, args, out, ports, clock, signals, exec, tty, camera, mic, speaker } = split(world);
+    // No foreign code, no network, no signals, no devices. The file system (the repository, and the scratch
+    // copy beside --out), the compiler as a program, and a clock for its deadline.
+    release(ffi);
+    release(out);
+    release(ports);
+    release(signals);
+    release(tty);
+    release(camera);
+    release(mic);
+    release(speaker);
+    var status = 0;
+    borrow mut heap as &!h in {
+        borrow args as &g in {
+            borrow fs as &f in {
+                borrow exec as &x in {
+                    borrow clock as &c in {
+                        borrow mut io as &!i in {
+                            status = body(h, g, f, x, c, i);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    release(heap);
+    release(args);
+    release(fs);
+    release(exec);
+    release(clock);
+    release(io);
+    return status;
+}

@@ -1,0 +1,443 @@
+edition 12;
+module dev.devtool;
+
+import std.buffer;
+import std.bytes;
+import std.dirs;
+import std.io;
+import std.json;
+import std.process;
+import dev.devio;
+import dev.pyjson;
+import dev.toml;
+
+// `dev.devtool` -- what the programs in `dev/` share beyond `dev.devio`: the strings of a parsed document, the
+// sections `dev.toml` writes, a tool's source files as cancho.toml lists them, the compiler's authority report
+// of a list of files, and generated/<tool>/built.cho (the file `dev/manifest` writes, and that `dev/variant` and
+// `dev/run_build` write into their scratch copies, so a variant's file is the committed one's).
+
+// One line on standard error: `<prefix>: <first><second>`.
+pub fn err_line[&i, &p, &a, &b](io: &!i Io, prefix: &p [byte], first: &a [byte], second: &b [byte]) -> [err_write] int {
+    io.error_all(io, prefix);
+    io.error_all(io, ": ");
+    io.error_all(io, first);
+    io.error_all(io, second);
+    return io.error_all(io, "\n");
+}
+
+// One line on standard error, as Python's `sys.exit(text)` writes it.
+pub fn exit_line[&i, &a](io: &!i Io, text: &a [byte]) -> [err_write] int {
+    io.error_all(io, text);
+    return io.error_all(io, "\n");
+}
+
+// The decoded text of the string at node `i` (empty for anything else).
+pub fn text_of[&h, &s, &t](heap: &!h Heap, src: &s [byte], tape: &t [int], i: int) -> [heap] buffer.Buffer {
+    if json.string_plain(tape, i) {
+        return buffer.append(heap, buffer.empty(heap, 16), json.string_view(src, tape, i));
+    }
+    let n = json.string_length(src, tape, i);
+    if n < 0 {
+        return buffer.empty(heap, 1);
+    }
+    let tmp = box_slice(heap, n + 1, byte_of(0));
+    var got = 0;
+    borrow mut tmp as &!w in {
+        got = json.string_into(src, tape, i, contents(w));
+    }
+    var out = buffer.empty(heap, n + 1);
+    borrow tmp as &r in {
+        let all = contents(r);
+        if got >= 0 {
+            out = buffer.append(heap, out, all[0..got]);
+        }
+    }
+    unbox_slice(heap, tmp);
+    return out;
+}
+
+// The keys object of the `nth` section (from 0) named `name` with `array` as given, in a document `dev.toml`
+// wrote, or -1.
+pub fn section[&s, &t, &n](src: &s [byte], tape: &t [int], name: &n [byte], array: bool, nth: int) -> [] int {
+    var seen = 0;
+    var j = 1;
+    var k = 0;
+    while k < json.count(tape, 0) {
+        let is_array = json.kind(tape, json.get(src, tape, j, "array")) == json.kind_true();
+        if json.string_equals(src, tape, json.get(src, tape, j, "name"), name) && is_array == array {
+            if seen == nth {
+                return json.get(src, tape, j, "keys");
+            }
+            seen = seen + 1;
+        }
+        j = json.skip(tape, j);
+        k = k + 1;
+    }
+    return 0 - 1;
+}
+
+// How many sections named `name` with `array` as given.
+pub fn sections[&s, &t, &n](src: &s [byte], tape: &t [int], name: &n [byte], array: bool) -> [] int {
+    var n = 0;
+    while section(src, tape, name, array, n) >= 0 {
+        n = n + 1;
+    }
+    return n;
+}
+
+// The keys of the `[[bin]]` whose name is `name`, or -1.
+pub fn bin_entry[&s, &t, &n](src: &s [byte], tape: &t [int], name: &n [byte]) -> [] int {
+    var k = 0;
+    while k < sections(src, tape, "bin", true) {
+        let entry = section(src, tape, "bin", true, k);
+        if json.string_equals(src, tape, json.get(src, tape, entry, "name"), name) {
+            return entry;
+        }
+        k = k + 1;
+    }
+    return 0 - 1;
+}
+
+// A cancho string literal of `text`: six escapes, no others, one line. The buffer, and false when `text` holds a
+// control character that cannot be written in one.
+pub fn literal[&h, &t](heap: &!h Heap, out: buffer.Buffer, text: &t [byte]) -> [heap] (buffer.Buffer, bool) {
+    var b = buffer.push(heap, out, byte_of(34));
+    var ok = true;
+    var k = 0;
+    while k < len(text) {
+        let c = int_of(text[k]);
+        if c == 92 {
+            b = buffer.append(heap, b, "\\\\");
+        } else if c == 34 {
+            b = buffer.append(heap, b, "\\\"");
+        } else if c == 10 {
+            b = buffer.append(heap, b, "\\n");
+        } else if c == 9 {
+            b = buffer.append(heap, b, "\\t");
+        } else if c == 13 {
+            b = buffer.append(heap, b, "\\r");
+        } else if c < 32 {
+            ok = false;
+        } else {
+            b = buffer.push(heap, b, byte_of(c));
+        }
+        k = k + 1;
+    }
+    return (buffer.push(heap, b, byte_of(34)), ok);
+}
+
+// generated/<tool>/built.cho, from the compact authority, the compact schema and the pin.
+pub fn generated[&h, &a, &s, &p](heap: &!h Heap, authority: &a [byte], schema: &s [byte], pin: &p [byte]) -> [heap] (buffer.Buffer, bool) {
+    var b = buffer.empty(heap, len(authority) + len(schema) + 1024);
+    b = buffer.append(heap, b, "edition 5;\n\nmodule toolbox.built;\n\n");
+    b = buffer.append(heap, b, "// Generated by dev/manifest.cho -- do not edit. The compiler's authority");
+    b = buffer.append(heap, b, "\n// report for this tool, the tool's JSON Schema, and the compiler it was\n// written for, as `introspect` prints them (cancho docs/agent-toolbox.md D12).\n\npub fn authority() -> [] &static [byte] {\n    return ");
+    let (b1, ok1) = literal(heap, b, authority);
+    b = buffer.append(heap, b1, ";\n}\n\npub fn schema() -> [] &static [byte] {\n    return ");
+    let (b2, ok2) = literal(heap, b, schema);
+    b = buffer.append(heap, b2, ";\n}\n\npub fn compiler() -> [] &static [byte] {\n    return ");
+    let (b3, ok3) = literal(heap, b, pin);
+    return (buffer.append(heap, b3, ";\n}\n"), ok1 && ok2 && ok3);
+}
+
+// `compact` of node `i` of a document, or an empty buffer and false.
+pub fn compact_of[&h, &s, &t](heap: &!h Heap, src: &s [byte], tape: &t [int], i: int) -> [heap] (buffer.Buffer, bool) {
+    let (b, code) = pyjson.compact(heap, src, tape, i);
+    return (b, code == 0);
+}
+
+// A file of the repository, as `dev.toml` read it, or a refusal on standard error (`<prefix>: <path>: ...`).
+pub fn toml_file[&h, &d, &i, &x, &p](heap: &!h Heap, root: &d Dir, io: &!i Io, prefix: &x [byte], path: &p [byte]) -> [heap, dir_read, file_read, err_write] (buffer.Buffer, bool) {
+    let (text, errno) = devio.read_file(heap, root, path);
+    if errno != 0 {
+        err_line(io, prefix, path, ": cannot be read");
+        return (text, false);
+    }
+    var out = buffer.empty(heap, 1);
+    var ok = false;
+    borrow text as &tb in {
+        let (j, code, at) = toml.to_json(heap, buffer.bytes(tb));
+        buffer.drop(heap, out);
+        out = j;
+        if code != 0 {
+            var place = buffer.append(heap, buffer.empty(heap, 64), ": line ");
+            place = buffer.push_nat(heap, place, toml.line_of(buffer.bytes(tb), at));
+            place = buffer.append(heap, place, ": ");
+            place = buffer.append(heap, place, toml.message(code));
+            borrow place as &wb in {
+                err_line(io, prefix, path, buffer.bytes(wb));
+            }
+            buffer.drop(heap, place);
+        } else {
+            ok = true;
+        }
+    }
+    buffer.drop(heap, text);
+    return (out, ok);
+}
+
+// The compiler's authority report of the files in `argv` (already holding `authority`), or a refusal on standard
+// error, as Python's `manifest.derive` wrote it.
+pub fn derive[&h, &x, &c, &d, &i, &p, &a](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, root: &d Dir, io: &!i Io, program: &p [byte], argv: &a [byte]) -> [heap, exec(""), clock, poll, err_write] (buffer.Buffer, bool) {
+    let (out, err, ran) = devio.run(heap, exec, clock, root, program, argv);
+    if ran.code != 0 {
+        io.error_all(io, "cancho authority failed:\n");
+        borrow out as &ob in {
+            io.error_all(io, buffer.bytes(ob));
+        }
+        borrow err as &eb in {
+            io.error_all(io, buffer.bytes(eb));
+        }
+        io.error_all(io, "\n");
+        buffer.drop(heap, err);
+        return (out, false);
+    }
+    buffer.drop(heap, err);
+    return (out, true);
+}
+
+// The source files of the `[[bin]]` at node `entry`, as Python's `manifest.sources` lists them (a directory is
+// its `*.cho` files that are not hidden, sorted; anything else is itself), relative to the repository's root and
+// joined by `\n`. False when a source directory cannot be listed.
+pub fn sources[&h, &d, &s, &t](heap: &!h Heap, root: &d Dir, src: &s [byte], tape: &t [int], entry: int) -> [heap, dir_read] (buffer.Buffer, bool) {
+    var paths = buffer.empty(heap, 1024);
+    var count = 0;
+    var ok = true;
+    let list = json.get(src, tape, entry, "sources");
+    var j = list + 1;
+    var k = 0;
+    while k < json.count(tape, list) && ok {
+        let one = text_of(heap, src, tape, j);
+        borrow one as &ob in {
+            let s = buffer.bytes(ob);
+            match dirs.enter(root, s) {
+                DirOpened::Ok(sub) => {
+                    var held = sub;
+                    borrow held as &hd in {
+                        let names = dirs.list(heap, hd, 100000);
+                        borrow names as &nb in {
+                            if dirs.failed(nb) != 0 || dirs.truncated(nb) {
+                                ok = false;
+                            }
+                            var i = 0;
+                            while i < dirs.count(nb) {
+                                let name = dirs.name(nb, i);
+                                if bytes.ends_with(name, ".cho") && int_of(name[0]) != 46 {
+                                    if count > 0 {
+                                        paths = buffer.push(heap, paths, byte_of(10));
+                                    }
+                                    count = count + 1;
+                                    paths = buffer.append(heap, paths, s);
+                                    paths = buffer.push(heap, paths, byte_of(47));
+                                    paths = buffer.append(heap, paths, name);
+                                }
+                                i = i + 1;
+                            }
+                        }
+                        dirs.drop(heap, names);
+                    }
+                    dir_close(held);
+                }
+                DirOpened::Failed(errno) => {
+                    if count > 0 {
+                        paths = buffer.push(heap, paths, byte_of(10));
+                    }
+                    count = count + 1;
+                    paths = buffer.append(heap, paths, s);
+                }
+            }
+        }
+        buffer.drop(heap, one);
+        j = json.skip(tape, j);
+        k = k + 1;
+    }
+    return (paths, ok);
+}
+
+// How many `\n`-joined entries `list` holds (0 for an empty one).
+pub fn entries[&l](list: &l [byte]) -> [] int {
+    if len(list) == 0 {
+        return 0;
+    }
+    return bytes.count_byte(list, 10) + 1;
+}
+
+// Entry `n` (from 0) of a `\n`-joined list.
+pub fn entry[&l](list: &l [byte], n: int) -> [] &l [byte] {
+    return bytes.field(list, 10, n + 1);
+}
+
+// The position of `needle` in `text` at or after `from`, or -1.
+pub fn find_from[&t, &n](text: &t [byte], needle: &n [byte], from: int) -> [] int {
+    if from > len(text) {
+        return 0 - 1;
+    }
+    let k = bytes.find(text[from..len(text)], needle);
+    if k < 0 {
+        return k;
+    }
+    return from + k;
+}
+
+// How many times `needle` (not empty) occurs in `text`, without overlap, as Python's `str.count`.
+pub fn count_of[&t, &n](text: &t [byte], needle: &n [byte]) -> [] int {
+    var n = 0;
+    var at = find_from(text, needle, 0);
+    while at >= 0 {
+        n = n + 1;
+        at = find_from(text, needle, at + len(needle));
+    }
+    return n;
+}
+
+// `text` with `old` (not empty) replaced by `new`, every occurrence when `most` is negative, else at most `most`,
+// left to right, as Python's `str.replace`.
+pub fn replace[&h, &t, &o, &n](heap: &!h Heap, text: &t [byte], old: &o [byte], new: &n [byte], most: int) -> [heap] buffer.Buffer {
+    var out = buffer.empty(heap, len(text) + 64);
+    var from = 0;
+    var done = 0;
+    var at = find_from(text, old, 0);
+    while at >= 0 && (most < 0 || done < most) {
+        out = buffer.append(heap, out, text[from..at]);
+        out = buffer.append(heap, out, new);
+        from = at + len(old);
+        done = done + 1;
+        at = find_from(text, old, from);
+    }
+    return buffer.append(heap, out, text[from..len(text)]);
+}
+
+// Is `path` what Python's `posixpath.normpath` answers for it, `path` being absolute? (`dotdot` true answers as
+// `pathlib.PurePosixPath`, which keeps `..`.) Two leading slashes stay two in both; three or more become one.
+pub fn normal_absolute[&p](path: &p [byte], dotdot: bool) -> [] bool {
+    if len(path) == 0 || int_of(path[0]) != 47 {
+        return false;
+    }
+    var lead = 0;
+    while lead < len(path) && int_of(path[lead]) == 47 {
+        lead = lead + 1;
+    }
+    if lead > 2 {
+        return false;
+    }
+    if lead == len(path) {
+        return true;
+    }
+    let rest = path[lead..len(path)];
+    var start = 0;
+    var k = 0;
+    while k <= len(rest) {
+        if k == len(rest) || int_of(rest[k]) == 47 {
+            let comp = rest[start..k];
+            if len(comp) == 0 || bytes.equal(comp, ".") {
+                return false;
+            }
+            if bytes.equal(comp, "..") && dotdot == false {
+                return false;
+            }
+            start = k + 1;
+        }
+        k = k + 1;
+    }
+    return true;
+}
+
+// The last component of `path` (`pathlib`'s `name`), and the component before it (`parent.name`).
+pub fn base_name[&p](path: &p [byte]) -> [] &p [byte] {
+    var k = len(path) - 1;
+    while k >= 0 {
+        if int_of(path[k]) == 47 {
+            return path[k + 1..len(path)];
+        }
+        k = k - 1;
+    }
+    return path;
+}
+
+pub fn dir_name[&p](path: &p [byte]) -> [] &p [byte] {
+    var k = len(path) - 1;
+    while k >= 0 {
+        if int_of(path[k]) == 47 {
+            return path[0..k];
+        }
+        k = k - 1;
+    }
+    return path[0..0];
+}
+
+// A document parsed onto a fresh tape: the tape, and false when it is not JSON. The caller unboxes the tape.
+pub fn tape_of[&h, &s](heap: &!h Heap, src: &s [byte]) -> [heap] (Box[[int]], bool) {
+    let tape = box_slice(heap, json.tape_len(src), 0);
+    var ok = false;
+    borrow mut tape as &!t in {
+        ok = json.parse(src, contents(t)) > 0;
+    }
+    return (tape, ok);
+}
+
+// The `cancho build <files> --std -o <out>` of the `\n`-joined `files`; when it refuses, `heading` and then what
+// it printed go to standard error. True when it built.
+pub fn build[&h, &x, &c, &d, &i, &p, &f, &o, &g](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, root: &d Dir, io: &!i Io, program: &p [byte], files: &f [byte], out: &o [byte], heading: &g [byte]) -> [heap, exec(""), clock, poll, err_write] bool {
+    let (a0, e0) = process.add(heap, process.argv(heap, 4096), "build");
+    var argv = a0;
+    var ok = e0 == 0;
+    var k = 0;
+    while k < entries(files) {
+        let (na, ne) = process.add(heap, argv, entry(files, k));
+        argv = na;
+        ok = ok && ne == 0;
+        k = k + 1;
+    }
+    let (b1, x1) = process.add(heap, argv, "--std");
+    let (b2, x2) = process.add(heap, b1, "-o");
+    let (b3, x3) = process.add(heap, b2, out);
+    var built = false;
+    borrow b3 as &ab in {
+        if ok && x1 == 0 && x2 == 0 && x3 == 0 {
+            let (o, e, ran) = devio.run(heap, exec, clock, root, program, process.list(ab));
+            built = ran.code == 0;
+            if built == false {
+                io.error_all(io, heading);
+                borrow o as &ob in {
+                    io.error_all(io, buffer.bytes(ob));
+                }
+                borrow e as &eb in {
+                    io.error_all(io, buffer.bytes(eb));
+                }
+            }
+            buffer.drop(heap, o);
+            buffer.drop(heap, e);
+        }
+    }
+    process.drop(heap, b3);
+    return built;
+}
+
+// `cancho authority <files> --std --output json` of the `\n`-joined `files`.
+pub fn derive_files[&h, &x, &c, &d, &i, &p, &f](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, root: &d Dir, io: &!i Io, program: &p [byte], files: &f [byte]) -> [heap, exec(""), clock, poll, err_write] (buffer.Buffer, bool) {
+    let (a0, e0) = process.add(heap, process.argv(heap, 4096), "authority");
+    var argv = a0;
+    var ok = e0 == 0;
+    var k = 0;
+    while k < entries(files) {
+        let (na, ne) = process.add(heap, argv, entry(files, k));
+        argv = na;
+        ok = ok && ne == 0;
+        k = k + 1;
+    }
+    let (b1, x1) = process.add(heap, argv, "--std");
+    let (b2, x2) = process.add(heap, b1, "--output");
+    let (b3, x3) = process.add(heap, b2, "json");
+    var result = buffer.empty(heap, 1);
+    var good = false;
+    borrow b3 as &ab in {
+        if ok && x1 == 0 && x2 == 0 && x3 == 0 {
+            buffer.drop(heap, result);
+            let (r, rok) = derive(heap, exec, clock, root, io, program, process.list(ab));
+            result = r;
+            good = rok;
+        }
+    }
+    process.drop(heap, b3);
+    return (result, good);
+}

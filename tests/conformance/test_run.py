@@ -1,7 +1,7 @@
 """`run` (docs/next-tools.md section 3): the gates that are about starting a program.
 
 `run` starts only programs found in one directory, baked into the binary, so these
-tests build a variant with a scratch programs directory (scripts/run_build.py) and judge
+tests build a variant with a scratch programs directory (dev/run_build.cho) and judge
 it from outside: the bytes of its answer, the processes it leaves, the files the programs
 write. The shared gates (M1, M3, M6) that need a built `build/run` are in the other test
 files; `run` is not in harness.TOOLS because it is opt-in and several of those gates (M2
@@ -29,9 +29,8 @@ import unittest
 
 import jsonschema
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "scripts"))
 from harness import ROOT, peak_rss, schema  # noqa: E402
-import run_build  # noqa: E402
+import devprog  # noqa: E402
 
 
 def link(programs, name, target):
@@ -68,7 +67,7 @@ class Run(unittest.TestCase):
         link(cls.programs, "sleep", "sleep")
         link(cls.programs, "env", "env")
         link(cls.programs, "wc", "wc")
-        run_build.build(str(cls.programs), str(cls.out))
+        devprog.run_build(cls.programs, cls.out)
         cls.validator = jsonschema.Draft202012Validator(schema("run"))
 
     @classmethod
@@ -261,12 +260,12 @@ class Run(unittest.TestCase):
     def test_the_default_build_names_the_default_directory(self):
         committed = json.loads((ROOT / "manifests" / "run.authority.json").read_text())
         labels = {(l["name"], l["argument"]) for l in committed["labels"]}
-        self.assertIn(("exec", run_build.DEFAULT), labels)
+        self.assertIn(("exec", devprog.PROGRAMS_DEFAULT), labels)
 
     def test_the_directory_is_validated(self):
         for bad in ["relative/dir", "/", "/a/../b", '/a"b', "/a/./b"]:
             with self.assertRaises(SystemExit):
-                run_build.build(bad, str(self.work / "never"))
+                devprog.run_build(bad, self.work / "never")
 
 
 if __name__ == "__main__":

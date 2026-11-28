@@ -137,7 +137,8 @@ measured are in [`docs/mcp.md`](mcp.md).
 
 ```sh
 # After step 2 above: the server, with the tools' directory baked in
-python3 scripts/mcp.py build --bin "$PWD/build" --out build/mcp
+mkdir -p build/dev && cancho build dev/mcp.cho dev/lib/*.cho contract/*.cho --std -o build/dev/mcp
+build/dev/mcp build --cancho "$(command -v cancho)" --bin "$PWD/build" --out build/mcp
 
 # Serve a workspace: every call is confined to it
 build/mcp --root /path/to/workspace [--timeout-ms 30000] [--max-output 16777216]
@@ -483,7 +484,7 @@ clock, foreign code or the environment.
 
 `fs_read("")` names the *kind* of access, not its extent. Extent comes from
 `--root`, or from a build with the root baked in. For example,
-`scripts/variant.py --tool seek --root /srv/work` builds a `seek` whose
+`build/dev/variant --cancho "$(command -v cancho)" --tool seek --root /srv/work --out DIR` builds a `seek` whose
 authority reads `fs_read("/srv/work")`.
 
 ### Memory and determinism
@@ -596,8 +597,9 @@ schemas/            one JSON Schema per tool (written by scripts/schemas.py)
 tools.toml          the authority ceiling a person writes and reviews
 tests/*.cho          unit tests of the contract
 tests/conformance/  the conformance gates, run against the built binaries
-dev/                manifest.cho, package.cho (and dev/lib/): the generated files, in cancho
-scripts/            schemas.py, variant.py, toolbench.py, site.py
+dev/                manifest.cho, package.cho, mcp.cho (the generated files) and variant.cho,
+                    run_build.cho (a tool with a literal baked in), with dev/lib/: in cancho
+scripts/            schemas.py, toolbench.py, site.py
 ```
 
 The checks CI runs, in order:

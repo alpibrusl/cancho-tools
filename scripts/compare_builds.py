@@ -5,7 +5,7 @@ standard output and the same standard error.
     python3 scripts/compare_builds.py BUILD_A BUILD_B
 
 Each directory holds the tools as `cancho build` writes them (`build/`). The invocations are
-`introspect` and `skill` of every tool (the table drives both, and `scripts/mcp.py` writes the MCP
+`introspect` and `skill` of every tool (the table drives both, and `dev/mcp` writes the MCP
 tool definitions from the first), the conformance corpus of `tests/conformance/test_schema.py` (every
 shape of success and refusal, on one shared fixture), and, for every flag of every tool read from its
 own `introspect`: the flag alone, with `=value`, mistyped (a letter dropped, a letter added: the

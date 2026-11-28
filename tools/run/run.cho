@@ -13,7 +13,7 @@ edition 7;
 //
 // * PROGRAM is a name, never a path: it is looked up in one directory that is
 //   in this file's source (`programs()` and the `narrow` in `main`, which
-//   `scripts/run_build.py` rewrites together for a deployment). That
+//   `dev/run_build` rewrites together for a deployment). That
 //   directory is the allow-list. A name with a `/`, or empty, `.` or `..`, is
 //   `run.program-name`; one the directory does not hold is
 //   `run.program-not-found`.
@@ -42,7 +42,7 @@ import toolbox.out;
 import toolbox.path;
 import toolbox.text;
 
-// The programs directory. `scripts/run_build.py` replaces this literal and the
+// The programs directory. `dev/run_build` replaces this literal and the
 // one in `main` and in every `Exec(...)` below, together, because `narrow`
 // takes a literal (cancho docs/processes.md section 7.1).
 fn programs() -> [] &static [byte] {

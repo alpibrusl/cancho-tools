@@ -1,8 +1,12 @@
-"""The two programs in dev/ that keep the generated files true: dev/manifest
-(the authority manifests and generated/<tool>/built.cho, gate M6) and
-dev/package (the published contract store, .cancho-vcs). They replaced
-scripts/manifest.py and scripts/package.py and were checked byte for byte
-against them before those were removed (the pull request that added dev/).
+"""The programs in dev/ that keep the generated files true: dev/manifest
+(the authority manifests and generated/<tool>/built.cho, gate M6),
+dev/package (the published contract store, .cancho-vcs) and dev/mcp (the MCP
+server's definitions, generated/mcp/tools.cho); and the two that build a tool
+with a literal baked in, dev/variant (D14) and dev/run_build (`run`'s programs
+directory). They replaced scripts/manifest.py, scripts/package.py,
+scripts/mcp.py, scripts/variant.py and scripts/run_build.py and were checked
+byte for byte against them before those were removed (the pull requests that
+added dev/ and its second half).
 
 Each case runs on a copy of the repository, so nothing here writes to the
 checkout: a stale file is caught by --check, a regeneration puts back exactly
@@ -17,7 +21,8 @@ import subprocess
 import tempfile
 import unittest
 
-from harness import ROOT
+from harness import BIN, ROOT
+import devprog
 
 
 def compiler():
@@ -124,6 +129,50 @@ class Dev(unittest.TestCase):
         p = self.run_in(repo, self.package, "--check")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertFalse(os.path.exists(os.path.join(repo, ".cancho-vcs.fresh")))
+
+    def test_mcp_catches_stale_definitions_and_regenerates_the_committed_bytes(self):
+        repo = self.copy()
+        mcp = devprog.program("mcp")
+        generated = os.path.join(repo, "generated", "mcp", "tools.cho")
+        with open(generated, "rb") as f:
+            committed = f.read()
+        with open(generated, "wb") as f:
+            f.write(committed.replace(b"pub fn count()", b"pub fn count( )", 1))
+        p = subprocess.run([mcp, "--check", "--build-dir", str(BIN)], cwd=repo, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("generated/mcp/tools.cho is not what introspect says", p.stderr)
+        p = subprocess.run([mcp, "--build-dir", str(BIN)], cwd=repo, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        with open(generated, "rb") as f:
+            self.assertEqual(f.read(), committed)
+        p = subprocess.run([mcp, "--check", "--build-dir", str(BIN)], cwd=repo, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+    def test_the_bakers_refuse_a_directory_that_is_not_absolute_and_normal(self):
+        for bad in ["relative/dir", "/", "/a/../b", '/a"b', "/a/./b", "/a/", "///a"]:
+            p = devprog.call("variant", "--cancho", self.cancho, "--tool", "seek", "--root", bad, "--out", self.tmp.name)
+            self.assertEqual(p.returncode, 1, (bad, p.stdout + p.stderr))
+            self.assertIn("variant: --root must be an absolute, normalised directory other than /", p.stderr)
+            p = devprog.call("run_build", "--cancho", self.cancho, "--programs", bad, "--out", os.path.join(self.tmp.name, "never"))
+            self.assertEqual(p.returncode, 1, (bad, p.stdout + p.stderr))
+            self.assertIn("run_build: --programs must be an absolute, normalised directory other than /", p.stderr)
+        for bad in ["relative/dir", "/", '/a"b', "/a/./b"]:
+            p = devprog.call("mcp", "build", "--cancho", self.cancho, "--bin", bad, "--out", os.path.join(self.tmp.name, "never"))
+            self.assertEqual(p.returncode, 1, (bad, p.stdout + p.stderr))
+            self.assertIn("mcp: --bin must be an absolute, normalised directory other than /", p.stderr)
+
+    def test_run_build_refuses_a_source_that_does_not_name_the_default(self):
+        repo = self.copy()
+        source = os.path.join(repo, "tools", "run", "run.cho")
+        with open(source) as f:
+            text = f.read()
+        with open(source, "w") as f:
+            f.write(text.replace(devprog.PROGRAMS_DEFAULT, "/elsewhere"))
+        p = subprocess.run([devprog.program("run_build"), "--cancho", self.cancho, "--programs", "/srv/p",
+                            "--out", os.path.join(repo, "run")], cwd=repo, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("run_build: the source does not name /opt/cancho-tools/programs; nothing to bake", p.stderr)
+        self.assertFalse(os.path.exists(os.path.join(repo, ".run.src")))
 
     def test_both_refuse_a_compiler_that_is_not_an_absolute_path(self):
         for program in (self.manifest, self.package):

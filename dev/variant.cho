@@ -1,0 +1,247 @@
+edition 12;
+module dev.variant;
+
+import std.buffer;
+import std.bytes;
+import std.dirs;
+import std.io;
+import std.json;
+import dev.bake;
+import dev.devio;
+import dev.devtool;
+import dev.pyjson;
+
+// `dev/variant` -- build a tool with its root baked in (cancho docs/agent-toolbox.md D14). It replaces
+// `scripts/variant.py`.
+//
+//     build/dev/variant --cancho /abs/path/to/cancho --tool seek --root /srv/work --out DIR
+//
+// `narrow` takes a literal and nothing is generic over an `Fs` prefix (L5), so the type-level proof of a tool's
+// extent is a source substitution: every `Fs("")`, `fs_read("")` and `fs_write("")` becomes the baked
+// directory, main narrows its `Fs` to it, and --root is fixed to it (path.baked). The variant's manifest is
+// derived like any other (D12): its authority reads fs_read("/srv/work"), and that is what its `introspect`
+// prints.
+//
+// What it does not change: the variant is built from the same sources, so its behaviour is the tool's --
+// including `toolbox.place`, which opens every path beneath the root following no link. A writer's row names
+// the directory once, as fs_read, and writes by handle (dir_write), so no fs_write appears.
+//
+// The design's recommendation is followed: the transform is built and used in the tests
+// (tests/conformance/test_variant.py); no variant is shipped. The rewritten sources are kept in DIR/src and the
+// binary is DIR/<tool>; standard output is `{"binary": ..., "authority": <its labels>}` with an indent of 2.
+// `--out` is required (scripts/variant.py made a temporary directory without it; a cancho program has none).
+// Run in the repository's root. Exit: 0 built; 1 refused (a line on standard error says why); 2 bad usage.
+
+fn usage[&i](io: &!i Io) -> [err_write] int {
+    io.error_all(io, "usage: variant --cancho /abs/path/to/cancho --tool NAME --root DIR --out DIR   (run in the repository's root)\n");
+    return 2;
+}
+
+fn valid[&d](d: &d [byte]) -> [] bool {
+    return devtool.normal_absolute(d, false) && bytes.equal(d, "/") == false && bytes.find(d, "\"") < 0 && bytes.find(d, "\\") < 0;
+}
+
+// `out` without trailing slashes (pathlib's spelling of a directory), never empty.
+fn trimmed[&o](out: &o [byte]) -> [] &o [byte] {
+    var n = len(out);
+    while n > 1 && int_of(out[n - 1]) == 47 {
+        n = n - 1;
+    }
+    return out[0..n];
+}
+
+// The answer on standard output: the binary's path and the first report's labels, indented as Python's
+// `json.dumps(..., indent=2)`.
+fn answer[&h, &i, &b, &r](heap: &!h Heap, io: &!i Io, binary: &b [byte], report: &r [byte]) -> [heap, io_write, err_write] int {
+    let (tape, parsed) = devtool.tape_of(heap, report);
+    var status = 1;
+    borrow tape as &t in {
+        let tp = contents(t);
+        let labels = json.get(report, tp, 0, "labels");
+        if parsed && labels >= 0 {
+            var doc = buffer.append(heap, buffer.empty(heap, 4096), "{\"binary\":");
+            let (d1, e1) = pyjson.put_text(heap, doc, binary);
+            doc = buffer.append(heap, d1, ",\"authority\":");
+            let (d2, e2) = pyjson.put_node(heap, doc, report, tp, labels, 0 - 1);
+            doc = buffer.push(heap, d2, byte_of(125));
+            borrow doc as &db in {
+                let (dt, dok) = devtool.tape_of(heap, buffer.bytes(db));
+                borrow dt as &dtt in {
+                    if dok && e1 == 0 && e2 == 0 {
+                        let (pretty, pcode) = pyjson.pretty(heap, buffer.bytes(db), contents(dtt));
+                        borrow pretty as &pb in {
+                            if pcode == 0 {
+                                io.write_all(io, buffer.bytes(pb));
+                                io.write_all(io, "\n");
+                                status = 0;
+                            }
+                        }
+                        buffer.drop(heap, pretty);
+                    }
+                }
+                unbox_slice(heap, dt);
+            }
+            buffer.drop(heap, doc);
+        }
+    }
+    unbox_slice(heap, tape);
+    if status != 0 {
+        devtool.exit_line(io, "variant: the compiler's report cannot be written as Python did");
+    }
+    return status;
+}
+
+// The project is read: make DIR/src, bake the tool into it, build DIR/<tool>, and answer.
+fn baked[&h, &f, &x, &c, &d, &i, &p, &s, &t, &n, &v, &o](heap: &!h Heap, fs: &f Fs(""), exec: &x Exec(""), clock: &c Clock, root: &d Dir, io: &!i Io, program: &p [byte], psrc: &s [byte], ptape: &t [int], tool: &n [byte], base: &v [byte], out: &o [byte]) -> [heap, fs_read(""), dir_read, dir_write, file_read, file_write, exec(""), clock, poll, io_write, err_write] int {
+    let entry = devtool.bin_entry(psrc, ptape, tool);
+    if entry < 0 {
+        devtool.err_line(io, "variant", tool, ": cancho.toml has no [[bin]] of that name");
+        return 1;
+    }
+    let dir = trimmed(out);
+    var src = buffer.append(heap, buffer.empty(heap, 64), dir);
+    src = buffer.append(heap, src, "/src");
+    var binary = buffer.append(heap, buffer.empty(heap, 64), dir);
+    binary = buffer.push(heap, binary, byte_of(47));
+    binary = buffer.append(heap, binary, tool);
+    var start = ".";
+    var rel = 0;
+    if int_of(dir[0]) == 47 {
+        start = "/";
+        rel = 1;
+    }
+    var status = 1;
+    match open_dir(fs, start) {
+        DirOpened::Failed(errno) => {
+            devtool.err_line(io, "variant", start, ": cannot be opened");
+        }
+        DirOpened::Ok(d) => {
+            var held = d;
+            borrow held as &top in {
+                borrow src as &sb in {
+                    let made = devio.make_dirs(top, buffer.bytes(sb)[rel..len(buffer.bytes(sb))]);
+                    if made != 0 {
+                        devtool.err_line(io, "variant", buffer.bytes(sb), ": cannot be made");
+                    } else {
+                        match open_dir(fs, buffer.bytes(sb)) {
+                            DirOpened::Failed(errno) => {
+                                devtool.err_line(io, "variant", buffer.bytes(sb), ": cannot be opened");
+                            }
+                            DirOpened::Ok(sd) => {
+                                var scratch = sd;
+                                borrow scratch as &sdir in {
+                                    borrow binary as &bb in {
+                                        let (first, result) = bake.bake(heap, exec, clock, root, io, program, psrc, ptape, entry, tool, bake.mode_variant(), base, sdir, buffer.bytes(sb), buffer.bytes(bb), "variant");
+                                        borrow first as &fb in {
+                                            if result.built {
+                                                status = answer(heap, io, buffer.bytes(bb), buffer.bytes(fb));
+                                            }
+                                        }
+                                        buffer.drop(heap, first);
+                                    }
+                                }
+                                dir_close(scratch);
+                            }
+                        }
+                    }
+                }
+            }
+            dir_close(held);
+        }
+    }
+    buffer.drop(heap, src);
+    buffer.drop(heap, binary);
+    return status;
+}
+
+fn body[&h, &g, &f, &x, &c, &i](heap: &!h Heap, args: &g Args, fs: &f Fs(""), exec: &x Exec(""), clock: &c Clock, io: &!i Io) -> [heap, args, fs_read(""), dir_read, dir_write, file_read, file_write, exec(""), clock, poll, io_write, err_write] int {
+    var cancho = 0 - 1;
+    var tool = 0 - 1;
+    var base = 0 - 1;
+    var out = 0 - 1;
+    var bad = false;
+    var k = 1;
+    while k < arg_count(args) {
+        let a = arg(args, k);
+        if k + 1 < arg_count(args) && bytes.equal(a, "--cancho") && cancho < 0 {
+            cancho = k + 1;
+        } else if k + 1 < arg_count(args) && bytes.equal(a, "--tool") && tool < 0 {
+            tool = k + 1;
+        } else if k + 1 < arg_count(args) && bytes.equal(a, "--root") && base < 0 {
+            base = k + 1;
+        } else if k + 1 < arg_count(args) && bytes.equal(a, "--out") && out < 0 {
+            out = k + 1;
+        } else {
+            bad = true;
+        }
+        k = k + 2;
+    }
+    if bad || cancho < 0 || tool < 0 || base < 0 || out < 0 || len(arg(args, cancho)) == 0 || int_of(arg(args, cancho)[0]) != 47 || len(arg(args, out)) == 0 {
+        return usage(io);
+    }
+    if valid(arg(args, base)) == false {
+        devtool.exit_line(io, "variant: --root must be an absolute, normalised directory other than /");
+        return 1;
+    }
+    var status = 1;
+    match open_dir(fs, ".") {
+        DirOpened::Failed(errno) => {
+            devtool.err_line(io, "variant", ".", ": the working directory cannot be opened");
+        }
+        DirOpened::Ok(d) => {
+            var held = d;
+            borrow held as &root in {
+                let (proj, pok) = devtool.toml_file(heap, root, io, "variant", "cancho.toml");
+                if pok {
+                    borrow proj as &pb in {
+                        let (tape, parsed) = devtool.tape_of(heap, buffer.bytes(pb));
+                        borrow tape as &t in {
+                            if parsed {
+                                status = baked(heap, fs, exec, clock, root, io, arg(args, cancho), buffer.bytes(pb), contents(t), arg(args, tool), arg(args, base), arg(args, out));
+                            }
+                        }
+                        unbox_slice(heap, tape);
+                    }
+                }
+                buffer.drop(heap, proj);
+            }
+            dir_close(held);
+        }
+    }
+    return status;
+}
+
+fn main(world: World) -> [] int {
+    let Split { io, ffi, fs, heap, args, out, ports, clock, signals, exec, tty, camera, mic, speaker } = split(world);
+    // No foreign code, no network, no signals, no devices. The file system (the repository, and DIR), the
+    // compiler as a program, and a clock for its deadline.
+    release(ffi);
+    release(out);
+    release(ports);
+    release(signals);
+    release(tty);
+    release(camera);
+    release(mic);
+    release(speaker);
+    var status = 0;
+    borrow mut heap as &!h in {
+        borrow args as &g in {
+            borrow fs as &f in {
+                borrow exec as &x in {
+                    borrow clock as &c in {
+                        borrow mut io as &!i in {
+                            status = body(h, g, f, x, c, i);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    release(heap);
+    release(args);
+    release(fs);
+    release(exec);
+    release(clock);
+    release(io);
+    return status;
+}

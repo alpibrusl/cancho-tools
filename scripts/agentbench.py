@@ -132,8 +132,14 @@ def mcp_server_command(ws):
     exe = tasks.CACHE / "mcp"
     tasks.CACHE.mkdir(exist_ok=True)
     if not exe.exists() or exe.stat().st_mtime < (bin_dir() / "seek").stat().st_mtime:
-        subprocess.run([sys.executable, str(ROOT / "scripts" / "mcp.py"), "build", "--bin", str(bin_dir()), "--out", str(exe),
-                        "--build-dir", str(bin_dir())], check=True, capture_output=True)
+        cancho = os.path.abspath(shutil.which(os.environ.get("CANCHO", "cancho")))
+        dev = tasks.CACHE / "dev-mcp"
+        lib = sorted(str(p.relative_to(ROOT)) for p in (ROOT / "dev" / "lib").glob("*.cho"))
+        contract = sorted(str(p.relative_to(ROOT)) for p in (ROOT / "contract").glob("*.cho"))
+        subprocess.run([cancho, "build", "dev/mcp.cho", *lib, *contract, "--std", "-o", str(dev)], cwd=ROOT, check=True,
+                       capture_output=True)
+        subprocess.run([str(dev), "build", "--cancho", cancho, "--bin", str(bin_dir()), "--out", str(exe),
+                        "--build-dir", str(bin_dir())], cwd=ROOT, check=True, capture_output=True)
     return [str(exe), "--root", str(ws)]
 
 

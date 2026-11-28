@@ -1,6 +1,6 @@
 """The MCP server (#10, docs/mcp.md §6).
 
-The server is built with `scripts/mcp.py build`, its directory baked to this
+The server is built with `dev/mcp build`, its directory baked to this
 checkout's `build/`, and driven over stdio as a client would: one request per
 line, one answer per line. #10's gates first -- each tool's answer is the
 CLI's byte for byte, `--root` cannot be overridden, a tool not on the list is
@@ -18,9 +18,7 @@ import unittest
 
 from harness import BIN, ROOT, Fixture, introspect, run_argv, schema, validate
 
-sys.path.insert(0, str(ROOT / "scripts"))
-import manifest  # noqa: E402
-import mcp  # noqa: E402
+import devprog  # noqa: E402
 
 BUILT = {}
 
@@ -29,7 +27,7 @@ def server():
     """The server binary, built once for the module."""
     if "path" not in BUILT:
         out = pathlib.Path(tempfile.mkdtemp(prefix="mcp-")) / "mcp"
-        mcp.build(str(BIN), str(BIN.resolve()), str(out))
+        devprog.mcp_build(BIN, BIN.resolve(), out)
         BUILT["path"] = out
     return BUILT["path"]
 
@@ -117,7 +115,7 @@ class Server(unittest.TestCase):
 
     def test_a_server_built_with_run_lists_it_and_routes_to_it(self):
         out = pathlib.Path(tempfile.mkdtemp(prefix="mcp-run-")) / "mcp"
-        mcp.build(str(BIN), str(BIN.resolve()), str(out), ["run"])
+        devprog.mcp_build(BIN, BIN.resolve(), out, ["run"])
         data = b"".join(json.dumps(m).encode() + b"\n" for m in [
             {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
             call("run", {"program": "true", "args": ["a", "b"]}, 2),
@@ -153,7 +151,7 @@ class Server(unittest.TestCase):
     def test_tools_list_is_what_introspect_says(self):
         [r], _ = talk(self.fx.root, [{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}])
         listed = {t["name"]: t for t in r["result"]["tools"]}
-        self.assertEqual(sorted(listed), sorted(b["name"] for b in manifest.project()["bin"] if b["name"] not in mcp.OPT_IN))
+        self.assertEqual(sorted(listed), sorted(b["name"] for b in devprog.project()["bin"] if b["name"] not in devprog.MCP_OPT_IN))
         for name, t in listed.items():
             props = t["inputSchema"]["properties"]
             self.assertNotIn("root", props, name)
@@ -165,7 +163,7 @@ class Server(unittest.TestCase):
                 self.assertEqual(t["outputSchema"], schema(name))
             else:
                 self.assertNotIn("outputSchema", t)
-            required = {mcp.property_of_operand(o["name"]) for o in d["operands"] if o["min"] > 0}
+            required = {devprog.property_of_operand(o["name"]) for o in d["operands"] if o["min"] > 0}
             self.assertEqual(set(t["inputSchema"]["required"]), required, name)
 
     # ---- the writers through the server --------------------------------------
@@ -322,15 +320,15 @@ class Server(unittest.TestCase):
     def test_the_authority_is_the_bin_directory_and_nothing_else(self):
         with tempfile.TemporaryDirectory() as scratch:
             src = pathlib.Path(scratch)
-            (src / "tools.cho").write_text(mcp.generated(str(BIN), mcp.DEFAULT_BIN))
-            (src / "mcp.cho").write_text(mcp.SERVER.read_text())
-            out = subprocess.run([manifest.compiler(), "authority", str(src / "mcp.cho"), str(src / "tools.cho"),
+            (src / "tools.cho").write_text(devprog.mcp_module(BIN))
+            (src / "mcp.cho").write_text((ROOT / "server" / "mcp.cho").read_text())
+            out = subprocess.run([devprog.compiler(), "authority", str(src / "mcp.cho"), str(src / "tools.cho"),
                                   "--std", "--output", "json"], check=True, capture_output=True).stdout
         d = json.loads(out)
         self.assertTrue(d["bounded"])
         labels = {(l["name"], l["argument"]) for l in d["labels"]}
         self.assertEqual(labels, {("args", None), ("child_signal", None), ("clock", None), ("err_write", None),
-                                  ("exec", mcp.DEFAULT_BIN), ("heap", None), ("io_read", None),
+                                  ("exec", devprog.MCP_DEFAULT_BIN), ("heap", None), ("io_read", None),
                                   ("io_write", None), ("pipe_read", None), ("pipe_write", None), ("poll", None)})
 
     # ---- hostile input --------------------------------------------------------
@@ -362,8 +360,7 @@ class Server(unittest.TestCase):
 
 class Generated(unittest.TestCase):
     def test_the_definitions_are_current(self):
-        p = subprocess.run([sys.executable, str(ROOT / "scripts" / "mcp.py"), "--check", "--build-dir", str(BIN)],
-                           capture_output=True)
+        p = devprog.call("mcp", "--check", "--build-dir", str(BIN))
         self.assertEqual(p.returncode, 0, p.stderr)
 
 

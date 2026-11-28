@@ -1,6 +1,6 @@
 # An MCP server for the tools (#10): the design
 
-> **Status: built** (`server/mcp.cho`, `scripts/mcp.py`,
+> **Status: built** (`server/mcp.cho`, `dev/mcp.cho` (it was `scripts/mcp.py` until 2026-11-28),
 > `tests/conformance/test_mcp.py`), on cancho edition 7 with
 > `std.process` (cancho `docs/processes.md` §7.1, merged as cancho#276,
 > `fe32ac2`; `cancho.toml` now pins `f8ebe98`, cancho#299, which only adds statics in
@@ -18,9 +18,9 @@ else.**
 
 > **Updated 2026-10-19.** This document was written for eight tools and says "eight" in several places; the
 > default set is now ten (`list`, `move` and `archive` joined it), and `run` is an **opt-in** eleventh:
-> `scripts/mcp.py` leaves it out of the committed definitions and out of the server the tests build, and
+> `dev/mcp` leaves it out of the committed definitions and out of the server the tests build, and
 > `--with run` lists it. A server that lists `run` can start whatever the `run` binary's programs directory
-> holds, and nothing it sends reaches that directory (it is in `run`'s source, `scripts/run_build.py`). The "eight"
+> holds, and nothing it sends reaches that directory (it is in `run`'s source, baked by `dev/run_build`). The "eight"
 > below is the set at the time of writing, kept so the text still reads as what was measured then.
 
 ## 1. What a call becomes
@@ -89,7 +89,7 @@ result with `isError`, and a protocol failure is a JSON-RPC error.
 
 `introspect` gives each tool's flags (name, kind, role, default, help),
 operands (name, role, help, `...` for one or more), `output` (`document`
-or `stream`), summary and schema. At build time `scripts/mcp.py` turns that
+or `stream`), summary and schema. At build time `dev/mcp` turns that
 into `generated/mcp/tools.cho`: the `tools/list` result as one literal, and
 the table each call is checked against. `--check` fails when it differs
 from a fresh derivation, as `dev/manifest --check` does for authority.
@@ -165,7 +165,7 @@ takes a literal, so the refinement can be checked where it is written",
 measured with an argument as the prefix). A library cannot take an `Exec`
 of any prefix either (cancho `processes.md` §7.1). So the bound is a
 source substitution, as D14's variant bakes `--root` into `seek`:
-`scripts/mcp.py build --bin /opt/cancho-tools/bin` writes the literal into
+`dev/mcp build --bin /opt/cancho-tools/bin` writes the literal into
 `main`, and the authority report of that binary says
 `exec("/opt/cancho-tools/bin")`. A deployment that moves the tools rebuilds
 the server. That is the cost of a bound the compiler can see, and cancho

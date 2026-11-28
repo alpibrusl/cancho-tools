@@ -335,7 +335,7 @@ pub fn lexical[&h, &p](heap: &!h Heap, p: &p [byte]) -> [heap] (buffer.Buffer, b
     return normalise(heap, p, true);
 }
 
-// The root of a build-time variant (D14, `scripts/variant.py`): the
+// The root of a build-time variant (D14, `dev/variant`): the
 // program's `Fs` is narrowed to `baked`, so its authority names the
 // directory, and every path must be under it. `--root` may be omitted or
 // may name `baked` itself; any other value is refused, because a path

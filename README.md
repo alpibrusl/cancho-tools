@@ -188,7 +188,8 @@ Flags, more examples, and each tool's rules are in [docs/reference.md](docs/refe
 `server/mcp.cho` serves the ten default tools over MCP (`run` only if the server is built with `--with run`) (stdio, protocol `2025-06-18`). `tools/list` is generated from each tool's `introspect`, and a `tools/call` runs the binary and answers with its output byte for byte. It may start the binaries in the one directory it was built with, and nothing else; `--root` is the server's, never the model's.
 
 ```sh
-python3 scripts/mcp.py build --bin "$PWD/build" --out build/mcp
+mkdir -p build/dev && cancho build dev/mcp.cho dev/lib/*.cho contract/*.cho --std -o build/dev/mcp
+build/dev/mcp build --cancho "$(command -v cancho)" --bin "$PWD/build" --out build/mcp
 build/mcp --root /path/to/workspace
 ```
 
@@ -237,7 +238,7 @@ Supporting evidence: these tools are not built to win on speed, and mostly do no
 
 ## Contributing
 
-Every change goes through what CI runs: `cancho fmt --check contract tools tests generated server dev`, `cancho build`, `cancho test`, `scripts/schemas.py --check`, `build/dev/manifest --cancho "$(command -v cancho)" --check`, `scripts/demo_race.py --check`, `build/dev/package --cancho "$(command -v cancho)" --check`, `scripts/mcp.py --check`, `scripts/cli_mutants.py --check` (the mutants of the table scans), the conformance tests. A change that needs a new effect fails until `tools.toml` allows it. After changing a tool, run `python3 scripts/manifest.py` and `cancho build`; after changing what a tool prints, `python3 scripts/demo_race.py --update-readme` rewrites the generated sections of this file. Layout, the gates and how to build more tools on the contract package: [docs/reference.md](docs/reference.md#developing).
+Every change goes through what CI runs: `cancho fmt --check contract tools tests generated server dev`, `cancho build`, `cancho test`, `scripts/schemas.py --check`, `build/dev/manifest --cancho "$(command -v cancho)" --check`, `scripts/demo_race.py --check`, `build/dev/package --cancho "$(command -v cancho)" --check`, `build/dev/mcp --check`, `scripts/cli_mutants.py --check` (the mutants of the table scans), the conformance tests. A change that needs a new effect fails until `tools.toml` allows it. After changing a tool, run `build/dev/manifest --cancho "$(command -v cancho)"` and `cancho build`; after changing what a tool prints, `python3 scripts/demo_race.py --update-readme` rewrites the generated sections of this file. Layout, the gates and how to build more tools on the contract package: [docs/reference.md](docs/reference.md#developing).
 
 ## Licence
 

@@ -23,8 +23,7 @@ import unittest
 
 from harness import BIN, EVERY, ROOT, introspect, run
 
-sys.path.insert(0, str(ROOT / "scripts"))
-import mcp  # noqa: E402
+import devprog  # noqa: E402
 
 REQUIRED = ["tool", "version", "summary", "usage", "output", "schemas", "flags", "operands", "exit_codes", "rules",
             "limits", "authority", "reversibility", "guarantees"]
@@ -137,10 +136,10 @@ class EveryRefusalHasAHint(unittest.TestCase):
 
 class McpAnnotations(unittest.TestCase):
     def test_every_tool_tells_a_host_what_it_may_do(self):
+        listed = {t["name"]: t for t in devprog.mcp_list(BIN, ["run"])}
         for tool in EVERY:
             d = introspect(tool)
-            entry, _ = mcp.definition(d)
-            a = entry["annotations"]
+            a = listed[tool]["annotations"]
             self.assertEqual(set(a), {"title", "readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"})
             effects = set(d["authority"]["effects"])
             writes = bool(effects & {"file_write", "dir_write", "exec"})
@@ -150,7 +149,7 @@ class McpAnnotations(unittest.TestCase):
             self.assertEqual(a["openWorldHint"], "exec" in effects or "net_out" in effects, tool)
 
     def test_the_readers_are_read_only_and_the_one_that_starts_programs_reaches_outside(self):
-        by = {t: mcp.definition(introspect(t))[0]["annotations"] for t in EVERY}
+        by = {t["name"]: t["annotations"] for t in devprog.mcp_list(BIN, ["run"])}
         for reader in ("seek", "list", "peek", "jsonq", "tally", "hash"):
             self.assertTrue(by[reader]["readOnlyHint"], reader)
             self.assertFalse(by[reader]["destructiveHint"], reader)

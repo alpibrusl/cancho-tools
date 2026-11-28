@@ -1,0 +1,345 @@
+edition 12;
+module dev.bake;
+
+import std.buffer;
+import std.bytes;
+import std.io;
+import std.json;
+import dev.devio;
+import dev.devtool;
+import dev.pyjson;
+
+// `dev.bake` -- a tool built with a literal baked into its source (cancho docs/agent-toolbox.md D14): what
+// `dev/variant` (the root, scripts/variant.py before it) and `dev/run_build` (the programs directory,
+// scripts/run_build.py before it) share. `narrow` takes a literal, so the directory is in the source: each
+// source of the tool is copied into a scratch directory as `<its directory's name>__<its name>`, the copy
+// rewritten, the copy's own authority derived and embedded in its generated/<tool>/built.cho with the fixed
+// point checked, exactly as `dev/manifest` does for the shipped tools, and the copy built.
+
+// `run`'s committed programs directory, which `dev/run_build` replaces.
+pub fn programs_default() -> [] &static [byte] {
+    return "/opt/cancho-tools/programs";
+}
+
+// What to rewrite: `run_build` (the programs directory, in `run.cho`) or `variant` (the root, in every file, and
+// `main` of the tool narrowed to it).
+pub fn mode_run_build() -> [] int {
+    return 0;
+}
+
+pub fn mode_variant() -> [] int {
+    return 1;
+}
+
+// The call `main` resolves `--root` with, and what a variant calls instead.
+fn root_call() -> [] &static [byte] {
+    return "path.root(heap, args, cli.text(args, parsed, table, \"root\"), cli.value_index(parsed, table, \"root\"), e)";
+}
+
+fn quoted[&h, &a, &v, &b](heap: &!h Heap, before: &a [byte], value: &v [byte], after: &b [byte]) -> [heap] buffer.Buffer {
+    var b = buffer.append(heap, buffer.empty(heap, 128), before);
+    b = buffer.append(heap, b, value);
+    return buffer.append(heap, b, after);
+}
+
+// `text` with every `old` replaced by `new`, and the old buffer dropped.
+fn swap[&h, &o, &n](heap: &!h Heap, text: buffer.Buffer, old: &o [byte], new: &n [byte], most: int) -> [heap] buffer.Buffer {
+    var out = buffer.empty(heap, 1);
+    borrow text as &tb in {
+        buffer.drop(heap, out);
+        out = devtool.replace(heap, buffer.bytes(tb), old, new, most);
+    }
+    buffer.drop(heap, text);
+    return out;
+}
+
+fn swap_owned[&h](heap: &!h Heap, text: buffer.Buffer, old: buffer.Buffer, new: buffer.Buffer, most: int) -> [heap] buffer.Buffer {
+    var out = text;
+    borrow old as &ob in {
+        borrow new as &nb in {
+            out = swap(heap, out, buffer.bytes(ob), buffer.bytes(nb), most);
+        }
+    }
+    buffer.drop(heap, old);
+    buffer.drop(heap, new);
+    return out;
+}
+
+// A variant's rewrite of one source (scripts/variant.py's `transform`): the text, and 0 or the line that refuses.
+fn variant_text[&h, &t, &r](heap: &!h Heap, text: &t [byte], root: &r [byte], is_main: bool) -> [heap] (buffer.Buffer, &static [byte]) {
+    var out = buffer.append(heap, buffer.empty(heap, len(text) + 1), text);
+    out = swap_owned(heap, out, buffer.append(heap, buffer.empty(heap, 8), "Fs(\"\")"), quoted(heap, "Fs(\"", root, "\")"), 0 - 1);
+    out = swap_owned(heap, out, buffer.append(heap, buffer.empty(heap, 16), "fs_read(\"\")"), quoted(heap, "fs_read(\"", root, "\")"), 0 - 1);
+    out = swap_owned(heap, out, buffer.append(heap, buffer.empty(heap, 16), "fs_write(\"\")"), quoted(heap, "fs_write(\"", root, "\")"), 0 - 1);
+    if is_main == false {
+        return (out, "");
+    }
+    var call = buffer.append(heap, buffer.empty(heap, 160), "path.baked(heap, args, \"");
+    call = buffer.append(heap, call, root);
+    call = buffer.append(heap, call, "\", cli.text(args, parsed, table, \"root\"), cli.value_index(parsed, table, \"root\"), e)");
+    out = swap_owned(heap, out, buffer.append(heap, buffer.empty(heap, 160), root_call()), call, 0 - 1);
+    var refused = "";
+    var at = 0 - 1;
+    borrow out as &ob in {
+        if bytes.find(buffer.bytes(ob), "path.baked(") < 0 {
+            refused = "variant: the tool does not resolve --root through path.root; nothing to bake";
+        }
+        at = bytes.find(buffer.bytes(ob), "fn main(world: World)");
+    }
+    if len(refused) > 0 {
+        return (out, refused);
+    }
+    if at < 0 {
+        return (out, "variant: the tool has no fn main(world: World)");
+    }
+    // main: narrow the capability once, and lend the narrowed one.
+    var head = buffer.empty(heap, 1);
+    var main_body = buffer.empty(heap, 1);
+    borrow out as &ob in {
+        let all = buffer.bytes(ob);
+        buffer.drop(heap, head);
+        head = buffer.append(heap, buffer.empty(heap, at + 1), all[0..at]);
+        buffer.drop(heap, main_body);
+        main_body = buffer.append(heap, buffer.empty(heap, len(all) - at + 1), all[at..len(all)]);
+    }
+    buffer.drop(heap, out);
+    main_body = swap_owned(heap, main_body, buffer.append(heap, buffer.empty(heap, 32), "    var status = 0;\n"), quoted(heap, "    let confined = narrow(fs, \"", root, "\");\n    var status = 0;\n"), 1);
+    main_body = swap(heap, main_body, "            borrow fs as &f in {", "            borrow confined as &f in {", 1);
+    main_body = swap(heap, main_body, "    release(fs);", "    release(confined);", 1);
+    var shaped = false;
+    borrow main_body as &mb in {
+        shaped = devtool.count_of(buffer.bytes(mb), "confined") == 3;
+        head = buffer.append(heap, head, buffer.bytes(mb));
+    }
+    buffer.drop(heap, main_body);
+    if shaped == false {
+        return (head, "variant: main does not have the shape the transform expects");
+    }
+    return (head, "");
+}
+
+// `run_build`'s rewrite of one source: the programs directory in `run.cho`, nothing elsewhere.
+fn run_text[&h, &t, &n, &v](heap: &!h Heap, text: &t [byte], name: &n [byte], programs: &v [byte]) -> [heap] (buffer.Buffer, &static [byte]) {
+    if bytes.equal(name, "run.cho") == false {
+        return (buffer.append(heap, buffer.empty(heap, len(text) + 1), text), "");
+    }
+    if bytes.find(text, programs_default()) < 0 {
+        return (buffer.empty(heap, 1), "run_build: the source does not name /opt/cancho-tools/programs; nothing to bake");
+    }
+    return (devtool.replace(heap, text, programs_default(), programs, 0 - 1), "");
+}
+
+// The compact form of a document, or false.
+fn compact_doc[&h, &s](heap: &!h Heap, src: &s [byte]) -> [heap] (buffer.Buffer, bool) {
+    let (tape, parsed) = devtool.tape_of(heap, src);
+    var out = buffer.empty(heap, 1);
+    var ok = false;
+    borrow tape as &t in {
+        if parsed {
+            buffer.drop(heap, out);
+            let (c, cok) = devtool.compact_of(heap, src, contents(t), 0);
+            out = c;
+            ok = cok;
+        }
+    }
+    unbox_slice(heap, tape);
+    return (out, ok);
+}
+
+// What a bake answers: the first authority report (the document), and whether the tool was built.
+pub struct Baked {
+    built: bool,
+}
+
+// Bake `tool` (the `[[bin]]` at node `entry` of the project `psrc`), rewritten by `mode` with `value`, its copies
+// written beneath `sdir` (whose path, as the compiler is to be given it, is `spath`, empty for the working
+// directory) and built to `out`. `prefix` names the program in its refusals. Answers the first authority report.
+pub fn bake[&h, &x, &c, &d, &i, &p, &s, &t, &n, &v, &sd, &sp, &o, &f](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, root: &d Dir, io: &!i Io, program: &p [byte], psrc: &s [byte], ptape: &t [int], entry: int, tool: &n [byte], mode: int, value: &v [byte], sdir: &sd Dir, spath: &sp [byte], out: &o [byte], prefix: &f [byte]) -> [heap, dir_read, dir_write, file_read, file_write, exec(""), clock, poll, err_write] (buffer.Buffer, Baked) {
+    let (files, fok) = devtool.sources(heap, root, psrc, ptape, entry);
+    var targets = buffer.empty(heap, 1024);
+    var built_name = buffer.empty(heap, 64);
+    var have_built = false;
+    var failed = fok == false;
+    if failed {
+        devtool.err_line(io, prefix, tool, ": a source directory cannot be listed");
+    }
+    borrow files as &fb in {
+        let list = buffer.bytes(fb);
+        var k = 0;
+        while k < devtool.entries(list) && failed == false {
+            let path = devtool.entry(list, k);
+            let name = devtool.base_name(path);
+            let parent = devtool.base_name(devtool.dir_name(path));
+            let grand = devtool.base_name(devtool.dir_name(devtool.dir_name(path)));
+            var target = buffer.append(heap, buffer.empty(heap, 64), parent);
+            target = buffer.append(heap, target, "__");
+            target = buffer.append(heap, target, name);
+            let (text, errno) = devio.read_file(heap, root, path);
+            if errno != 0 {
+                devtool.err_line(io, prefix, path, ": cannot be read");
+                failed = true;
+            } else {
+                var rewritten = buffer.empty(heap, 1);
+                var refused = "";
+                borrow text as &tb in {
+                    buffer.drop(heap, rewritten);
+                    if mode == mode_variant() {
+                        let (r, why) = variant_text(heap, buffer.bytes(tb), value, bytes.equal(parent, tool) && bytes.equal(grand, "tools"));
+                        rewritten = r;
+                        refused = why;
+                    } else {
+                        let (r, why) = run_text(heap, buffer.bytes(tb), name, value);
+                        rewritten = r;
+                        refused = why;
+                    }
+                }
+                if len(refused) > 0 {
+                    devtool.exit_line(io, refused);
+                    failed = true;
+                } else {
+                    var wrote = 0;
+                    borrow target as &gb in {
+                        borrow rewritten as &rb in {
+                            wrote = devio.write_file(heap, sdir, buffer.bytes(gb), buffer.bytes(rb));
+                        }
+                        if wrote != 0 {
+                            devtool.err_line(io, prefix, buffer.bytes(gb), ": cannot be written");
+                            failed = true;
+                        }
+                        let suffix = "__built.cho";
+                        let is_built = bytes.ends_with(buffer.bytes(gb), "built.cho") && (mode == mode_run_build() || bytes.ends_with(buffer.bytes(gb), suffix));
+                        if is_built && have_built == false {
+                            built_name = buffer.append(heap, built_name, buffer.bytes(gb));
+                            have_built = true;
+                        }
+                        if k > 0 {
+                            targets = buffer.push(heap, targets, byte_of(10));
+                        }
+                        if len(spath) > 0 {
+                            targets = buffer.append(heap, targets, spath);
+                            targets = buffer.push(heap, targets, byte_of(47));
+                        }
+                        targets = buffer.append(heap, targets, buffer.bytes(gb));
+                    }
+                }
+                buffer.drop(heap, rewritten);
+            }
+            buffer.drop(heap, text);
+            buffer.drop(heap, target);
+            k = k + 1;
+        }
+    }
+    buffer.drop(heap, files);
+    var first = buffer.empty(heap, 1);
+    var built = false;
+    if failed == false && have_built == false {
+        devtool.err_line(io, prefix, tool, ": no generated/<tool>/built.cho among its sources");
+    } else if failed == false {
+        borrow targets as &tb in {
+            borrow built_name as &bb in {
+                buffer.drop(heap, first);
+                let (f, b) = finish(heap, exec, clock, root, io, program, psrc, ptape, tool, mode, sdir, buffer.bytes(tb), buffer.bytes(bb), out, prefix);
+                first = f;
+                built = b;
+            }
+        }
+    }
+    buffer.drop(heap, targets);
+    buffer.drop(heap, built_name);
+    return (first, Baked { built: built });
+}
+
+// The copies are written: the tool's schema and the pin, the first report, the embedded manifest, the fixed point,
+// the build. Answers the first report and whether the tool was built.
+fn finish[&h, &x, &c, &d, &i, &p, &s, &t, &n, &sd, &g, &b, &o, &f](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, root: &d Dir, io: &!i Io, program: &p [byte], psrc: &s [byte], ptape: &t [int], tool: &n [byte], mode: int, sdir: &sd Dir, targets: &g [byte], built_name: &b [byte], out: &o [byte], prefix: &f [byte]) -> [heap, dir_read, dir_write, file_read, file_write, exec(""), clock, poll, err_write] (buffer.Buffer, bool) {
+    let package = devtool.section(psrc, ptape, "package", false, 0);
+    let pin = devtool.text_of(heap, psrc, ptape, json.get(psrc, ptape, package, "cancho"));
+    var spath = buffer.append(heap, buffer.empty(heap, 64), "schemas/");
+    spath = buffer.append(heap, spath, tool);
+    spath = buffer.append(heap, spath, ".v1.json");
+    var schema = buffer.empty(heap, 1);
+    var serr = 0;
+    borrow spath as &sp in {
+        buffer.drop(heap, schema);
+        let (sch, e) = devio.read_file(heap, root, buffer.bytes(sp));
+        schema = sch;
+        serr = e;
+    }
+    buffer.drop(heap, spath);
+    let (first, fok) = devtool.derive_files(heap, exec, clock, root, io, program, targets);
+    var built = false;
+    if fok {
+        var sc = buffer.empty(heap, 1);
+        var sok = false;
+        var fc = buffer.empty(heap, 1);
+        var cok = false;
+        borrow schema as &sb in {
+            buffer.drop(heap, sc);
+            let (a, b) = compact_doc(heap, buffer.bytes(sb));
+            sc = a;
+            sok = b && serr == 0;
+        }
+        borrow first as &fb in {
+            buffer.drop(heap, fc);
+            let (a, b) = compact_doc(heap, buffer.bytes(fb));
+            fc = a;
+            cok = b;
+        }
+        if sok == false {
+            devtool.err_line(io, prefix, tool, ": schemas/<tool>.v1.json cannot be read as JSON");
+        } else if cok == false {
+            devtool.err_line(io, prefix, tool, ": the compiler's report is not JSON this can write as Python did");
+        } else {
+            var wrote = 1;
+            var lit_ok = false;
+            borrow fc as &fcb in {
+                borrow sc as &scb in {
+                    borrow pin as &pb in {
+                        let (text, ok) = devtool.generated(heap, buffer.bytes(fcb), buffer.bytes(scb), buffer.bytes(pb));
+                        lit_ok = ok;
+                        borrow text as &gb in {
+                            if ok {
+                                wrote = devio.write_file(heap, sdir, built_name, buffer.bytes(gb));
+                            }
+                        }
+                        buffer.drop(heap, text);
+                    }
+                }
+            }
+            if lit_ok == false {
+                devtool.exit_line(io, "a control character cannot be written in a cancho literal");
+            } else if wrote != 0 {
+                devtool.err_line(io, prefix, built_name, ": cannot be written");
+            } else {
+                let (second, ok2) = devtool.derive_files(heap, exec, clock, root, io, program, targets);
+                if ok2 {
+                    var same = false;
+                    borrow second as &s2 in {
+                        let (c2, c2ok) = compact_doc(heap, buffer.bytes(s2));
+                        borrow c2 as &c2b in {
+                            borrow fc as &fcb in {
+                                same = c2ok && bytes.equal(buffer.bytes(c2b), buffer.bytes(fcb));
+                            }
+                        }
+                        buffer.drop(heap, c2);
+                    }
+                    if same == false && mode == mode_run_build() {
+                        devtool.exit_line(io, "run_build: no fixed point -- embedding the manifest changed the authority");
+                    } else if same == false {
+                        devtool.exit_line(io, "variant: no fixed point");
+                    } else if mode == mode_run_build() {
+                        built = devtool.build(heap, exec, clock, root, io, program, targets, out, "run_build: the compiler refused:\n");
+                    } else {
+                        built = devtool.build(heap, exec, clock, root, io, program, targets, out, "variant: the compiler refused:\n");
+                    }
+                }
+                buffer.drop(heap, second);
+            }
+        }
+        buffer.drop(heap, sc);
+        buffer.drop(heap, fc);
+    }
+    buffer.drop(heap, schema);
+    buffer.drop(heap, pin);
+    return (first, built);
+}

@@ -17,11 +17,11 @@ import mcp.tools;
 // error, and keep a clock for the deadline. It holds no `Fs` and no `Net`, and
 // reads no file itself; the tools read, beneath the `--root` it hands them.
 //
-// A call is checked against the tables `scripts/mcp.py` generates from each
+// A call is checked against the tables `dev/mcp` generates from each
 // tool's `introspect` (generated/mcp/tools.cho), and becomes a fixed argv:
 // the binary by name, `--root=DIR` first and once, each flag as one
 // `--name=value` argument, then `--` and the operands (§1). The directory
-// below is the default; `scripts/mcp.py build --bin DIR` writes another into
+// below is the default; `dev/mcp build --bin DIR` writes another into
 // a copy and builds that, because `narrow` takes a literal (§5).
 
 // ---- the server's own command line -----------------------------------------

@@ -42,13 +42,14 @@ jobs:
         working-directory: tools
         run: cancho test
 
-      # The programs that keep the generated files true (they replaced scripts/manifest.py and
-      # scripts/package.py). A cancho program has no PATH, so each is given the compiler's path.
-      - name: Build the dev programs (dev/manifest, dev/package)
+      # The programs that keep the generated files true and bake a literal into a tool (they replaced
+      # scripts/manifest.py, package.py, mcp.py, variant.py and run_build.py). A cancho program has no
+      # PATH, so each is given the compiler's path.
+      - name: Build the dev programs (dev/manifest, dev/package, dev/mcp, dev/variant, dev/run_build)
         working-directory: tools
         run: |
           mkdir -p build/dev
-          for p in manifest package; do cancho build "dev/$p.cho" dev/lib/*.cho contract/*.cho --std -o "build/dev/$p"; done
+          for p in manifest package mcp variant run_build; do cancho build "dev/$p.cho" dev/lib/*.cho contract/*.cho --std -o "build/dev/$p"; done
 
       - name: Schemas are generated, not edited
         working-directory: tools
@@ -68,7 +69,7 @@ jobs:
 
       - name: The MCP server's tool definitions are generated from introspect (docs/mcp.md)
         working-directory: tools
-        run: python3 scripts/mcp.py --check
+        run: build/dev/mcp --check
 
       - name: The Pages site generates from these binaries
         working-directory: tools

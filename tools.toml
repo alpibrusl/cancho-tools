@@ -46,7 +46,7 @@ allow = ["args", "dir_read", "dir_write", "err_write", "file_read", "file_write"
 
 # The one tool that starts a program (docs/next-tools.md section 3; D15 as
 # amended). `exec(...)` is the programs directory the deployer chose, baked at
-# build by scripts/run_build.py; the committed source says the default.
+# build by dev/run_build; the committed source says the default.
 # `child_signal`, `pipe_read`, `pipe_write` and `poll` are the child's channels and
 # the wait on it. It declares `irreversible-consequential` and is opt-in.
 [run]

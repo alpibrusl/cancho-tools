@@ -19,8 +19,7 @@ import unittest
 from harness import ROOT, Fixture, TRAPS
 from test_confinement import CASES
 
-sys.path.insert(0, str(ROOT / "scripts"))
-import variant  # noqa: E402
+import devprog  # noqa: E402
 
 
 @unittest.skipUnless(shutil.which(os.environ.get("CANCHO", "cancho")), "the variant transform needs the compiler")
@@ -30,8 +29,8 @@ class Variant(unittest.TestCase):
         cls.fx = Fixture()
         cls.out = tempfile.mkdtemp(prefix="variant-")
         cls.root = str(cls.fx.root)
-        cls.seek, cls.seek_authority = variant.build("seek", cls.root, os.path.join(cls.out, "seek"))
-        cls.write, cls.write_authority = variant.build("write", cls.root, os.path.join(cls.out, "write"))
+        cls.seek, cls.seek_labels = devprog.variant("seek", cls.root, os.path.join(cls.out, "seek"))
+        cls.write, cls.write_labels = devprog.variant("write", cls.root, os.path.join(cls.out, "write"))
 
     @classmethod
     def tearDownClass(cls):
@@ -39,17 +38,19 @@ class Variant(unittest.TestCase):
         shutil.rmtree(cls.out, ignore_errors=True)
 
     def test_the_authority_names_the_directory(self):
-        labels = {(l["name"], l["argument"]) for l in self.seek_authority["labels"]}
+        labels = {(l["name"], l["argument"]) for l in self.seek_labels}
         self.assertIn(("fs_read", self.root), labels)
         self.assertNotIn(("fs_read", ""), labels)
-        labels = {(l["name"], l["argument"]) for l in self.write_authority["labels"]}
+        labels = {(l["name"], l["argument"]) for l in self.write_labels}
         # A write is beneath a directory opened under the narrowed `Fs`: the
         # row names the directory once, as fs_read, and writes by handle.
         self.assertIn(("fs_read", self.root), labels)
         self.assertIn(("dir_write", None), labels)
         self.assertNotIn("fs_write", {name for name, _ in labels})
+        # dev/variant prints the labels of the report it derived and embedded (scripts/variant.py
+        # answered the whole report): the binary's own `introspect` must say the same.
         embedded = json.loads(subprocess.run([str(self.seek), "introspect"], capture_output=True).stdout)["authority"]
-        self.assertEqual(embedded, self.seek_authority)
+        self.assertEqual(embedded["labels"], self.seek_labels)
 
     def test_no_path_case_traps_the_variant(self):
         failures = []

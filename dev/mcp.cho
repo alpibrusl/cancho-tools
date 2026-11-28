@@ -1,0 +1,1032 @@
+edition 12;
+module dev.mcp;
+
+import std.buffer;
+import std.bytes;
+import std.dirs;
+import std.io;
+import std.json;
+import std.process;
+import dev.devio;
+import dev.devtool;
+import dev.pyjson;
+
+// `dev/mcp` -- the MCP server's tool definitions, generated from `introspect` (docs/mcp.md section 3). It
+// replaces `scripts/mcp.py` and writes the same module.
+//
+//     build/dev/mcp [--bin DIR] [--build-dir DIR] [--with run]            # write generated/mcp/tools.cho
+//     build/dev/mcp --check [--build-dir DIR]                              # fail if it is not current
+//     build/dev/mcp build --cancho /abs/cancho --bin DIR --out FILE [--build-dir DIR] [--with run]
+//     build/dev/mcp --list [--build-dir DIR] [--with run]                  # the tools/list result, on stdout
+//     build/dev/mcp --print [--bin DIR] [--build-dir DIR] [--with run]     # the module, on stdout
+//
+// The tools are built first (`cancho build`); each one's `introspect` is the only description read. What it
+// writes is one cancho module, `mcp.tools`: the `tools/list` result as one literal, and for each tool the tables
+// a call is checked against -- the properties it may pass, the flag each becomes, its operands with their
+// counts, and how standard input reaches it.
+//
+// The server holds `Exec` narrowed to the directory of the binaries, and `narrow` takes a literal (docs/mcp.md
+// section 5), so the directory is in the source. The committed module and server say /opt/cancho-tools/bin;
+// `build --bin` writes both with another directory into a scratch copy (`.<out's name>.src/` beside --out,
+// removed when the build ends) and builds that, as `dev/variant` bakes `--root` (D14). Nothing a model sends
+// reaches the directory: it picks one of the listed names.
+//
+// `--list` and `--print` are for the tests (tests/conformance/test_mcp.py, test_agent_first.py), which read the
+// definitions instead of computing them again. Run in the repository's root. Exit: 0 done; 1 refused or not
+// current (a line on standard error says why); 2 bad usage.
+
+fn default_bin() -> [] &static [byte] {
+    return "/opt/cancho-tools/bin";
+}
+
+// A tool a deployment chooses to list: `run` starts programs, the one thing the other tools' authority rows deny
+// (docs/next-tools.md section 3, D15 as amended). The committed definitions and the server the tests build leave
+// it out; `--with run` puts it in.
+fn opt_in[&n](name: &n [byte]) -> [] bool {
+    return bytes.equal(name, "run");
+}
+
+fn generated_path() -> [] &static [byte] {
+    return "generated/mcp/tools.cho";
+}
+
+// A NUL ends each field of the tables (a field with a control byte cannot be written in a literal anyway).
+fn put_field[&h, &f](heap: &!h Heap, tables: buffer.Buffer, field: &f [byte]) -> [heap] buffer.Buffer {
+    return buffer.push(heap, buffer.append(heap, tables, field), byte_of(0));
+}
+
+fn field_of[&t](tables: &t [byte], n: int) -> [] &t [byte] {
+    return bytes.field(tables, 0, n + 1);
+}
+
+// Python's `json.dumps` of node `i` (compact), appended; false when it cannot be written as Python would.
+fn node[&h, &s, &t](heap: &!h Heap, out: buffer.Buffer, src: &s [byte], tape: &t [int], i: int) -> [heap] (buffer.Buffer, bool) {
+    let (b, code) = pyjson.put_node(heap, out, src, tape, i, 0 - 1);
+    return (b, code == 0);
+}
+
+fn text[&h, &x](heap: &!h Heap, out: buffer.Buffer, t: &x [byte]) -> [heap] (buffer.Buffer, bool) {
+    let (b, code) = pyjson.put_text(heap, out, t);
+    return (b, code == 0);
+}
+
+// Is the decoded string at node `i` equal to `want`?
+fn is_text[&s, &t, &w](src: &s [byte], tape: &t [int], i: int, want: &w [byte]) -> [] bool {
+    return i >= 0 && json.is_string(tape, i) && json.string_equals(src, tape, i, want);
+}
+
+// Is `want` an element (a string) of the array at node `arr`?
+fn has_text[&s, &t, &w](src: &s [byte], tape: &t [int], arr: int, want: &w [byte]) -> [] bool {
+    if arr < 0 || json.is_array(tape, arr) == false {
+        return false;
+    }
+    var j = arr + 1;
+    var k = 0;
+    while k < json.count(tape, arr) {
+        if is_text(src, tape, j, want) {
+            return true;
+        }
+        j = json.skip(tape, j);
+        k = k + 1;
+    }
+    return false;
+}
+
+// Python's `bool(v)` of node `i` (missing is false).
+fn truthy[&s, &t](src: &s [byte], tape: &t [int], i: int) -> [] bool {
+    if i < 0 {
+        return false;
+    }
+    let k = json.kind(tape, i);
+    if k == json.kind_true() {
+        return true;
+    }
+    if k == json.kind_int() {
+        return json.to_int(src, tape, i) != 0;
+    }
+    if k == json.kind_string() {
+        return json.string_length(src, tape, i) > 0;
+    }
+    if k == json.kind_array() || k == json.kind_object() {
+        return json.count(tape, i) > 0;
+    }
+    return false;
+}
+
+// Python's `int(text)` for the decimal text of a default: digits with an optional sign and blanks around them.
+// The number's text as Python prints it, and false for anything else.
+fn int_text[&h, &x](heap: &!h Heap, out: buffer.Buffer, raw: &x [byte]) -> [heap] (buffer.Buffer, bool) {
+    let t = bytes.trim(raw);
+    var k = 0;
+    var negative = false;
+    if len(t) > 0 && (int_of(t[0]) == 45 || int_of(t[0]) == 43) {
+        negative = int_of(t[0]) == 45;
+        k = 1;
+    }
+    if k >= len(t) {
+        return (out, false);
+    }
+    var j = k;
+    while j < len(t) {
+        if bytes.is_digit(int_of(t[j])) == false {
+            return (out, false);
+        }
+        j = j + 1;
+    }
+    while k < len(t) - 1 && int_of(t[k]) == 48 {
+        k = k + 1;
+    }
+    var b = out;
+    if negative && bytes.equal(t[k..len(t)], "0") == false {
+        b = buffer.push(heap, b, byte_of(45));
+    }
+    return (buffer.append(heap, b, t[k..len(t)]), true);
+}
+
+// The decoded string at node `i`, NUL-joined into `names` after a check that it is not there yet.
+fn name_in[&n, &x](names: &n [byte], want: &x [byte]) -> [] bool {
+    var start = 0;
+    var k = 0;
+    while k < len(names) {
+        if int_of(names[k]) == 0 {
+            if bytes.equal(names[start..k], want) {
+                return true;
+            }
+            start = k + 1;
+        }
+        k = k + 1;
+    }
+    return false;
+}
+
+// One property's key, `"prop":`, after a comma when it is not the first.
+fn key[&h, &p](heap: &!h Heap, props: buffer.Buffer, first: bool, prop: &p [byte]) -> [heap] (buffer.Buffer, bool) {
+    var b = props;
+    if first == false {
+        b = buffer.push(heap, b, byte_of(44));
+    }
+    let (b1, ok) = text(heap, b, prop);
+    return (buffer.push(heap, b1, byte_of(58)), ok);
+}
+
+// What one tool's definition found wrong: empty for nothing, else the line Python's `sys.exit` wrote.
+fn line3[&h, &a, &b, &c](heap: &!h Heap, x: &a [byte], y: &b [byte], z: &c [byte]) -> [heap] buffer.Buffer {
+    var l = buffer.append(heap, buffer.empty(heap, 128), x);
+    l = buffer.append(heap, l, y);
+    return buffer.append(heap, l, z);
+}
+
+// The schema of one flag (scripts/mcp.py's `schema_of_flag`), appended, and the kind word of its table row.
+// `bad` is the refusal (empty when none).
+fn flag_schema[&h, &s, &t, &n](heap: &!h Heap, out: buffer.Buffer, src: &s [byte], tape: &t [int], f: int, fname: &n [byte]) -> [heap] (buffer.Buffer, &static [byte], buffer.Buffer, bool) {
+    let kind_node = json.get(src, tape, f, "kind");
+    let kind = devtool.text_of(heap, src, tape, kind_node);
+    var b = out;
+    var word = "text";
+    var bad = buffer.empty(heap, 1);
+    var failed = false;
+    var ok = true;
+    var nat = false;
+    borrow kind as &kb in {
+        let k = buffer.bytes(kb);
+        if bytes.equal(k, "bool") {
+            b = buffer.append(heap, b, "{\"type\":\"boolean\"");
+            word = "bool";
+        } else if bytes.equal(k, "nat") {
+            b = buffer.append(heap, b, "{\"type\":\"integer\",\"minimum\":0");
+            word = "nat";
+            nat = true;
+        } else if bytes.equal(k, "hex64") {
+            b = buffer.append(heap, b, "{\"type\":\"string\",\"pattern\":\"^[0-9a-f]{64}$\"");
+        } else if bytes.starts_with(k, "choice:") {
+            b = buffer.append(heap, b, "{\"enum\":[");
+            let rest = k[7..len(k)];
+            var start = 0;
+            var j = 0;
+            var first = true;
+            while j <= len(rest) {
+                if j == len(rest) || int_of(rest[j]) == 47 {
+                    if first == false {
+                        b = buffer.push(heap, b, byte_of(44));
+                    }
+                    let (b1, o1) = text(heap, b, rest[start..j]);
+                    b = b1;
+                    ok = ok && o1;
+                    first = false;
+                    start = j + 1;
+                }
+                j = j + 1;
+            }
+            b = buffer.push(heap, b, byte_of(93));
+        } else if bytes.equal(k, "text") || bytes.equal(k, "any") || bytes.equal(k, "path") {
+            b = buffer.append(heap, b, "{\"type\":\"string\"");
+            if bytes.equal(k, "text") {
+                b = buffer.append(heap, b, ",\"minLength\":1");
+            }
+        } else {
+            buffer.drop(heap, bad);
+            bad = line3(heap, "mcp: flag ", fname, " has a kind this script does not know: ");
+            bad = buffer.append(heap, bad, k);
+            failed = true;
+        }
+    }
+    buffer.drop(heap, kind);
+    if failed {
+        return (b, word, bad, true);
+    }
+    b = buffer.append(heap, b, ",\"description\":");
+    let (b2, o2) = node(heap, b, src, tape, json.get(src, tape, f, "help"));
+    b = b2;
+    ok = ok && o2;
+    let def = json.get(src, tape, f, "default");
+    if def >= 0 && json.is_null(tape, def) == false {
+        b = buffer.append(heap, b, ",\"default\":");
+        if nat && json.is_string(tape, def) {
+            let dt = devtool.text_of(heap, src, tape, def);
+            borrow dt as &db in {
+                let (b3, o3) = int_text(heap, b, buffer.bytes(db));
+                b = b3;
+                ok = ok && o3;
+            }
+            buffer.drop(heap, dt);
+        } else {
+            let (b3, o3) = node(heap, b, src, tape, def);
+            b = b3;
+            ok = ok && o3;
+        }
+    }
+    b = buffer.push(heap, b, byte_of(125));
+    if ok == false {
+        buffer.drop(heap, bad);
+        bad = line3(heap, "mcp: flag ", fname, " cannot be written as Python did");
+        return (b, word, bad, true);
+    }
+    return (b, word, bad, false);
+}
+
+// One tool (scripts/mcp.py's `definition`): its `tools/list` entry appended to `list` (after a comma when `n` is
+// not 0), its five table fields to `tables`. The third answer is the refusal, `failed` true when there is one.
+fn definition[&h, &s, &t](heap: &!h Heap, list: buffer.Buffer, tables: buffer.Buffer, src: &s [byte], tape: &t [int], n: int) -> [heap] (buffer.Buffer, buffer.Buffer, buffer.Buffer, bool) {
+    let tool = devtool.text_of(heap, src, tape, json.get(src, tape, 0, "tool"));
+    var props = buffer.empty(heap, 2048);
+    var names = buffer.empty(heap, 256);
+    var required = buffer.empty(heap, 64);
+    var flag_rows = buffer.empty(heap, 512);
+    var operand_rows = buffer.empty(heap, 128);
+    var row_fields = buffer.empty(heap, 512);
+    var bad = buffer.empty(heap, 1);
+    var failed = false;
+    var ok = true;
+    var nprops = 0;
+    var nflags = 0;
+    var nrequired = 0;
+    var noperands = 0;
+    var has_stdin_flag = false;
+    var cur_list = list;
+    var cur_tables = tables;
+    borrow tool as &tb in {
+        let name = buffer.bytes(tb);
+        let flags = json.get(src, tape, 0, "flags");
+        var j = flags + 1;
+        var k = 0;
+        while k < json.count(tape, flags) && failed == false {
+            let fname = devtool.text_of(heap, src, tape, json.get(src, tape, j, "name"));
+            borrow fname as &fb in {
+                let fl = buffer.bytes(fb);
+                if bytes.equal(fl, "--stdin") {
+                    has_stdin_flag = true;
+                }
+                let withheld = is_text(src, tape, json.get(src, tape, j, "role"), "root") || bytes.equal(fl, "--format") || bytes.equal(fl, "--stdin");
+                if withheld == false {
+                    var prop = fl[0..0];
+                    if len(fl) > 2 {
+                        prop = fl[2..len(fl)];
+                    }
+                    let (p1, ko) = key(heap, props, nprops == 0, prop);
+                    let (p2, word, why, wrong) = flag_schema(heap, p1, src, tape, j, fl);
+                    props = p2;
+                    ok = ok && ko;
+                    if wrong {
+                        buffer.drop(heap, bad);
+                        bad = why;
+                        failed = true;
+                    } else {
+                        buffer.drop(heap, why);
+                        names = buffer.push(heap, buffer.append(heap, names, prop), byte_of(0));
+                        nprops = nprops + 1;
+                        if nflags > 0 {
+                            flag_rows = buffer.push(heap, flag_rows, byte_of(59));
+                        }
+                        flag_rows = buffer.append(heap, flag_rows, prop);
+                        flag_rows = buffer.push(heap, flag_rows, byte_of(124));
+                        flag_rows = buffer.append(heap, flag_rows, fl);
+                        flag_rows = buffer.push(heap, flag_rows, byte_of(124));
+                        flag_rows = buffer.append(heap, flag_rows, word);
+                        row_fields = put_field(heap, put_field(heap, put_field(heap, row_fields, prop), fl), word);
+                        nflags = nflags + 1;
+                    }
+                }
+            }
+            buffer.drop(heap, fname);
+            j = json.skip(tape, j);
+            k = k + 1;
+        }
+        let operands = json.get(src, tape, 0, "operands");
+        j = operands + 1;
+        k = 0;
+        while k < json.count(tape, operands) && failed == false {
+            let oname = devtool.text_of(heap, src, tape, json.get(src, tape, j, "name"));
+            var prop = buffer.empty(heap, 32);
+            borrow oname as &ob in {
+                let on = buffer.bytes(ob);
+                var end = len(on);
+                while end > 0 && int_of(on[end - 1]) == 46 {
+                    end = end - 1;
+                }
+                var x = 0;
+                while x < end {
+                    prop = buffer.push(heap, prop, byte_of(bytes.to_lower(int_of(on[x]))));
+                    x = x + 1;
+                }
+                if bytes.ends_with(on, "...") {
+                    prop = buffer.push(heap, prop, byte_of(115));
+                }
+                borrow prop as &pb in {
+                    let pr = buffer.bytes(pb);
+                    borrow names as &nb in {
+                        if name_in(buffer.bytes(nb), pr) {
+                            buffer.drop(heap, bad);
+                            bad = line3(heap, "mcp: ", name, "'s operand ");
+                            bad = buffer.append(heap, bad, on);
+                            bad = buffer.append(heap, bad, " and a flag are both `");
+                            bad = buffer.append(heap, bad, pr);
+                            bad = buffer.append(heap, bad, "`");
+                            failed = true;
+                        }
+                    }
+                    if failed == false {
+                        let min_node = json.get(src, tape, j, "min");
+                        let max_node = json.get(src, tape, j, "max");
+                        let (p1, ko) = key(heap, props, nprops == 0, pr);
+                        props = p1;
+                        ok = ok && ko;
+                        if json.is_int(tape, max_node) && json.to_int(src, tape, max_node) == 1 {
+                            props = buffer.append(heap, props, "{\"type\":\"string\",\"description\":");
+                            let (p2, o2) = node(heap, props, src, tape, json.get(src, tape, j, "help"));
+                            props = buffer.push(heap, p2, byte_of(125));
+                            ok = ok && o2;
+                        } else {
+                            props = buffer.append(heap, props, "{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":");
+                            let (p2, o2) = node(heap, props, src, tape, json.get(src, tape, j, "help"));
+                            props = p2;
+                            ok = ok && o2;
+                            if json.to_int(src, tape, min_node) > 0 {
+                                props = buffer.append(heap, props, ",\"minItems\":");
+                                let (p3, o3) = node(heap, props, src, tape, min_node);
+                                props = p3;
+                                ok = ok && o3;
+                            }
+                            if json.is_null(tape, max_node) == false {
+                                props = buffer.append(heap, props, ",\"maxItems\":");
+                                let (p4, o4) = node(heap, props, src, tape, max_node);
+                                props = p4;
+                                ok = ok && o4;
+                            }
+                            props = buffer.push(heap, props, byte_of(125));
+                        }
+                        names = buffer.push(heap, buffer.append(heap, names, pr), byte_of(0));
+                        nprops = nprops + 1;
+                        if json.to_int(src, tape, min_node) > 0 {
+                            if nrequired > 0 {
+                                required = buffer.push(heap, required, byte_of(44));
+                            }
+                            let (r1, o5) = text(heap, required, pr);
+                            required = r1;
+                            ok = ok && o5;
+                            nrequired = nrequired + 1;
+                        }
+                        if noperands > 0 {
+                            operand_rows = buffer.push(heap, operand_rows, byte_of(59));
+                        }
+                        var min_text = buffer.empty(heap, 16);
+                        let (m1, o6) = node(heap, min_text, src, tape, min_node);
+                        min_text = m1;
+                        ok = ok && o6;
+                        var max_text = buffer.empty(heap, 16);
+                        if json.is_null(tape, max_node) == false {
+                            let (m2, o7) = node(heap, max_text, src, tape, max_node);
+                            max_text = m2;
+                            ok = ok && o7;
+                        }
+                        operand_rows = buffer.append(heap, operand_rows, pr);
+                        operand_rows = buffer.push(heap, operand_rows, byte_of(124));
+                        borrow min_text as &mb in {
+                            operand_rows = buffer.append(heap, operand_rows, buffer.bytes(mb));
+                            row_fields = put_field(heap, put_field(heap, row_fields, pr), buffer.bytes(mb));
+                        }
+                        operand_rows = buffer.push(heap, operand_rows, byte_of(124));
+                        borrow max_text as &xb in {
+                            operand_rows = buffer.append(heap, operand_rows, buffer.bytes(xb));
+                            row_fields = put_field(heap, row_fields, buffer.bytes(xb));
+                        }
+                        buffer.drop(heap, min_text);
+                        buffer.drop(heap, max_text);
+                        noperands = noperands + 1;
+                    }
+                }
+            }
+            buffer.drop(heap, prop);
+            buffer.drop(heap, oname);
+            j = json.skip(tape, j);
+            k = k + 1;
+        }
+        let authority = json.get(src, tape, 0, "authority");
+        let effects = json.get(src, tape, authority, "effects");
+        var stdin = "";
+        if has_stdin_flag {
+            stdin = "flag";
+        } else if has_text(src, tape, effects, "io_read") {
+            stdin = "implicit";
+        }
+        if failed == false && len(stdin) > 0 {
+            var clash = false;
+            borrow names as &nb in {
+                clash = name_in(buffer.bytes(nb), "stdin");
+            }
+            if clash {
+                buffer.drop(heap, bad);
+                bad = line3(heap, "mcp: ", name, " already has a property `stdin`");
+                failed = true;
+            } else {
+                let (p1, ko) = key(heap, props, nprops == 0, "stdin");
+                props = buffer.append(heap, p1, "{\"type\":\"string\",\"description\":\"what the tool reads as standard input");
+                if bytes.equal(stdin, "flag") {
+                    props = buffer.append(heap, props, " (sent with --stdin)\"}");
+                } else {
+                    props = buffer.append(heap, props, " when no file is named\"}");
+                }
+                ok = ok && ko;
+                nprops = nprops + 1;
+            }
+        }
+        let rev_cheap = is_text(src, tape, json.get(src, tape, 0, "reversibility"), "reversible-cheap");
+        let writes = has_text(src, tape, effects, "file_write") || has_text(src, tape, effects, "dir_write") || has_text(src, tape, effects, "exec");
+        let outside = has_text(src, tape, effects, "exec") || has_text(src, tape, effects, "net_out") || has_text(src, tape, effects, "net_in");
+        let idempotent = truthy(src, tape, json.get(src, tape, json.get(src, tape, 0, "guarantees"), "idempotent"));
+        let document = is_text(src, tape, json.get(src, tape, 0, "output"), "document");
+        var schema_node = 0 - 1;
+        if failed == false && document {
+            var sname = buffer.append(heap, buffer.empty(heap, 32), name);
+            sname = buffer.append(heap, sname, ".v1");
+            borrow sname as &sb in {
+                schema_node = json.get(src, tape, json.get(src, tape, 0, "schemas"), buffer.bytes(sb));
+            }
+            buffer.drop(heap, sname);
+            if schema_node < 0 {
+                buffer.drop(heap, bad);
+                bad = line3(heap, "mcp: ", name, ": introspect names no schema of its own (schemas.<tool>.v1)");
+                failed = true;
+            }
+        }
+        if failed == false {
+            borrow row_fields as &rb in {
+                let rows = buffer.bytes(rb);
+                var x = 0;
+                var start = 0;
+                while x < len(rows) && failed == false {
+                    if int_of(rows[x]) == 0 {
+                        let one = rows[start..x];
+                        if bytes.find(one, ";") >= 0 || bytes.find(one, "|") >= 0 {
+                            buffer.drop(heap, bad);
+                            bad = line3(heap, "mcp: ", name, ": `");
+                            bad = buffer.append(heap, bad, one);
+                            bad = buffer.append(heap, bad, "` would split the table");
+                            failed = true;
+                        }
+                        start = x + 1;
+                    }
+                    x = x + 1;
+                }
+            }
+        }
+        if failed == false && ok == false {
+            buffer.drop(heap, bad);
+            bad = line3(heap, "mcp: ", name, ": introspect holds what this cannot write as Python did");
+            failed = true;
+        }
+        if failed == false {
+            var b = cur_list;
+            if n > 0 {
+                b = buffer.push(heap, b, byte_of(44));
+            }
+            b = buffer.append(heap, b, "{\"name\":");
+            let (b1, o1) = node(heap, b, src, tape, json.get(src, tape, 0, "tool"));
+            b = buffer.append(heap, b1, ",\"description\":");
+            let (b2, o2) = node(heap, b, src, tape, json.get(src, tape, 0, "summary"));
+            b = buffer.append(heap, b2, ",\"inputSchema\":{\"type\":\"object\",\"properties\":{");
+            borrow props as &pb in {
+                b = buffer.append(heap, b, buffer.bytes(pb));
+            }
+            b = buffer.append(heap, b, "},\"required\":[");
+            borrow required as &qb in {
+                b = buffer.append(heap, b, buffer.bytes(qb));
+            }
+            b = buffer.append(heap, b, "],\"additionalProperties\":false},\"annotations\":{\"title\":");
+            let (b3, o3) = node(heap, b, src, tape, json.get(src, tape, 0, "tool"));
+            b = buffer.append(heap, b3, ",\"readOnlyHint\":");
+            b = buffer.append(heap, b, flag_word(rev_cheap && writes == false));
+            b = buffer.append(heap, b, ",\"destructiveHint\":");
+            b = buffer.append(heap, b, flag_word(rev_cheap == false));
+            b = buffer.append(heap, b, ",\"idempotentHint\":");
+            b = buffer.append(heap, b, flag_word(idempotent));
+            b = buffer.append(heap, b, ",\"openWorldHint\":");
+            b = buffer.append(heap, b, flag_word(outside));
+            b = buffer.push(heap, b, byte_of(125));
+            if document {
+                b = buffer.append(heap, b, ",\"outputSchema\":");
+                let (b4, o4) = node(heap, b, src, tape, schema_node);
+                b = b4;
+            }
+            b = buffer.push(heap, b, byte_of(125));
+            var t = put_field(heap, cur_tables, name);
+            borrow flag_rows as &fr in {
+                t = put_field(heap, t, buffer.bytes(fr));
+            }
+            borrow operand_rows as &orr in {
+                t = put_field(heap, t, buffer.bytes(orr));
+            }
+            t = put_field(heap, t, stdin);
+            let out_text = devtool.text_of(heap, src, tape, json.get(src, tape, 0, "output"));
+            borrow out_text as &otb in {
+                t = put_field(heap, t, buffer.bytes(otb));
+            }
+            buffer.drop(heap, out_text);
+            cur_list = b;
+            cur_tables = t;
+        }
+    }
+    buffer.drop(heap, props);
+    buffer.drop(heap, names);
+    buffer.drop(heap, required);
+    buffer.drop(heap, flag_rows);
+    buffer.drop(heap, operand_rows);
+    buffer.drop(heap, row_fields);
+    buffer.drop(heap, tool);
+    return (cur_list, cur_tables, bad, failed);
+}
+
+fn flag_word(v: bool) -> [] &static [byte] {
+    if v {
+        return "true";
+    }
+    return "false";
+}
+
+// The listed tools' introspect, in cancho.toml's order: the `tools/list` entries (`{"tools":[...]}`), the tables
+// and how many tools. False after a line on standard error.
+fn definitions[&h, &x, &c, &d, &i, &s, &t, &b](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, root: &d Dir, io: &!i Io, psrc: &s [byte], ptape: &t [int], build_dir: &b [byte], with_run: bool) -> [heap, exec(""), clock, poll, err_write] (buffer.Buffer, buffer.Buffer, int, bool) {
+    var list = buffer.append(heap, buffer.empty(heap, 65536), "{\"tools\":[");
+    var tables = buffer.empty(heap, 8192);
+    var n = 0;
+    var failed = false;
+    var k = 0;
+    while k < devtool.sections(psrc, ptape, "bin", true) && failed == false {
+        let entry = devtool.section(psrc, ptape, "bin", true, k);
+        let tool = devtool.text_of(heap, psrc, ptape, json.get(psrc, ptape, entry, "name"));
+        borrow tool as &tb in {
+            let tn = buffer.bytes(tb);
+            if opt_in(tn) == false || with_run {
+                var path = buffer.empty(heap, 128);
+                if int_of(build_dir[0]) != 47 {
+                    path = buffer.append(heap, path, "./");
+                }
+                path = buffer.append(heap, path, build_dir);
+                path = buffer.push(heap, path, byte_of(47));
+                path = buffer.append(heap, path, tn);
+                let (a0, e0) = process.add(heap, process.argv(heap, 32), "introspect");
+                borrow path as &pb in {
+                    borrow a0 as &ab in {
+                        let (out, err, ran) = devio.run(heap, exec, clock, root, buffer.bytes(pb), process.list(ab));
+                        buffer.drop(heap, err);
+                        if ran.code != 0 {
+                            devtool.err_line(io, "mcp", buffer.bytes(pb), " introspect failed (build the tools first: cancho build)");
+                            failed = true;
+                        } else {
+                            borrow out as &ob in {
+                                let (tape, parsed) = devtool.tape_of(heap, buffer.bytes(ob));
+                                borrow tape as &tt in {
+                                    if parsed == false {
+                                        devtool.err_line(io, "mcp", buffer.bytes(pb), " introspect is not JSON");
+                                        failed = true;
+                                    } else {
+                                        let (l2, t2, why, wrong) = definition(heap, list, tables, buffer.bytes(ob), contents(tt), n);
+                                        list = l2;
+                                        tables = t2;
+                                        if wrong {
+                                            borrow why as &wb in {
+                                                devtool.exit_line(io, buffer.bytes(wb));
+                                            }
+                                            failed = true;
+                                        } else {
+                                            n = n + 1;
+                                        }
+                                        buffer.drop(heap, why);
+                                    }
+                                }
+                                unbox_slice(heap, tape);
+                            }
+                        }
+                        buffer.drop(heap, out);
+                    }
+                }
+                process.drop(heap, a0);
+                buffer.drop(heap, path);
+            }
+        }
+        buffer.drop(heap, tool);
+        k = k + 1;
+    }
+    list = buffer.append(heap, list, "]}");
+    return (list, tables, n, failed == false);
+}
+
+// One `if i == k { return <literal>; }` per tool for field `f` of the tables.
+fn field_fn[&h, &n, &t](heap: &!h Heap, out: buffer.Buffer, fname: &n [byte], tables: &t [byte], count: int, f: int) -> [heap] (buffer.Buffer, bool) {
+    var b = buffer.append(heap, out, "\npub fn ");
+    b = buffer.append(heap, b, fname);
+    b = buffer.append(heap, b, "(i: int) -> [] &static [byte] {\n");
+    var ok = true;
+    var i = 0;
+    while i < count {
+        b = buffer.append(heap, b, "    if i == ");
+        b = buffer.push_nat(heap, b, i);
+        b = buffer.append(heap, b, " {\n        return ");
+        let (b1, lok) = devtool.literal(heap, b, field_of(tables, 5 * i + f));
+        b = buffer.append(heap, b1, ";\n    }\n");
+        ok = ok && lok;
+        i = i + 1;
+    }
+    return (buffer.append(heap, b, "    return \"\";\n}\n"), ok);
+}
+
+// The module (scripts/mcp.py's `generated`), or false after a line on standard error.
+fn module_text[&h, &i, &l, &t, &b](heap: &!h Heap, io: &!i Io, list: &l [byte], tables: &t [byte], count: int, bin_dir: &b [byte]) -> [heap, err_write] (buffer.Buffer, bool) {
+    var b = buffer.empty(heap, len(list) + len(tables) * 2 + 4096);
+    b = buffer.append(heap, b, "edition 5;\n\nmodule mcp.tools;\n\n// Generated by dev/mcp.cho from each tool's `introspect` -- do not edit\n// (docs/mcp.md §3). The `tools/list` result, and for tool `i` the tables a\n// call is checked against: its properties as flags (`property|flag|kind`,\n// kind `bool`, `nat` or `text`), its operands in order\n// (`property|min|max`, `max` empty for unbounded), how standard input reaches\n// it (`flag`, `implicit` or empty), and its output (`document` or `stream`).\n\npub fn list_result() -> [] &static [byte] {\n    return ");
+    let (b1, ok1) = devtool.literal(heap, b, list);
+    b = buffer.append(heap, b1, ";\n}\n\npub fn count() -> [] int {\n    return ");
+    b = buffer.push_nat(heap, b, count);
+    b = buffer.append(heap, b, ";\n}\n");
+    var ok = ok1;
+    let (f0, o0) = field_fn(heap, b, "name", tables, count, 0);
+    let (f1, o1) = field_fn(heap, f0, "flags", tables, count, 1);
+    let (f2, o2) = field_fn(heap, f1, "operands", tables, count, 2);
+    let (f3, o3) = field_fn(heap, f2, "stdin", tables, count, 3);
+    let (f4, o4) = field_fn(heap, f3, "output", tables, count, 4);
+    b = f4;
+    ok = ok && o0 && o1 && o2 && o3 && o4;
+    b = buffer.append(heap, b, "\n// The binary for tool `i`, beneath the directory the server's `Exec` is\n// narrowed to.\npub fn path(i: int) -> [] &static [byte] {\n");
+    var i = 0;
+    while i < count {
+        b = buffer.append(heap, b, "    if i == ");
+        b = buffer.push_nat(heap, b, i);
+        b = buffer.append(heap, b, " {\n        return ");
+        var p = buffer.append(heap, buffer.empty(heap, 64), bin_dir);
+        p = buffer.push(heap, p, byte_of(47));
+        p = buffer.append(heap, p, field_of(tables, 5 * i));
+        borrow p as &pb in {
+            let (b2, lok) = devtool.literal(heap, b, buffer.bytes(pb));
+            b = buffer.append(heap, b2, ";\n    }\n");
+            ok = ok && lok;
+        }
+        buffer.drop(heap, p);
+        i = i + 1;
+    }
+    b = buffer.append(heap, b, "    return \"\";\n}\n");
+    if ok == false {
+        devtool.exit_line(io, "a control character cannot be written in a cancho literal");
+    }
+    return (b, ok);
+}
+
+// Is `d` a directory the server may be baked to (scripts/mcp.py's `check_bin`: pathlib's normal form, which keeps
+// `..`)?
+fn valid_bin[&d](d: &d [byte]) -> [] bool {
+    return devtool.normal_absolute(d, true) && bytes.equal(d, "/") == false && bytes.find(d, "\"") < 0 && bytes.find(d, "\\") < 0 && bytes.find(d, "\n") < 0;
+}
+
+// What the arguments asked.
+pub struct Ask {
+    command: int,
+    bin: int,
+    build_dir: int,
+    out: int,
+    cancho: int,
+    with_run: bool,
+}
+
+fn command_write() -> [] int {
+    return 0;
+}
+
+fn command_check() -> [] int {
+    return 1;
+}
+
+fn command_build() -> [] int {
+    return 2;
+}
+
+fn command_list() -> [] int {
+    return 3;
+}
+
+fn command_print() -> [] int {
+    return 4;
+}
+
+// `build`: the module and the baked server written into the scratch directory beside `out`, built, removed.
+fn build_server[&h, &f, &x, &c, &d, &i, &p, &m, &b, &o](heap: &!h Heap, fs: &f Fs(""), exec: &x Exec(""), clock: &c Clock, root: &d Dir, io: &!i Io, program: &p [byte], text_of_module: &m [byte], bin_dir: &b [byte], out: &o [byte]) -> [heap, fs_read(""), dir_read, dir_write, file_read, file_write, exec(""), clock, poll, err_write] int {
+    let (server, serr) = devio.read_file(heap, root, "server/mcp.cho");
+    if serr != 0 {
+        devtool.exit_line(io, "mcp: server/mcp.cho cannot be read");
+        buffer.drop(heap, server);
+        return 1;
+    }
+    var old = buffer.append(heap, buffer.empty(heap, 32), "\"");
+    old = buffer.append(heap, old, default_bin());
+    var new = buffer.append(heap, buffer.empty(heap, 32), "\"");
+    new = buffer.append(heap, new, bin_dir);
+    var baked = buffer.empty(heap, 1);
+    borrow server as &sb in {
+        borrow old as &ob in {
+            borrow new as &nb in {
+                buffer.drop(heap, baked);
+                baked = devtool.replace(heap, buffer.bytes(sb), buffer.bytes(ob), buffer.bytes(nb), 0 - 1);
+            }
+        }
+    }
+    buffer.drop(heap, server);
+    buffer.drop(heap, old);
+    buffer.drop(heap, new);
+    var parent = devtool.dir_name(out);
+    if len(parent) == 0 {
+        parent = ".";
+    }
+    var name = buffer.append(heap, buffer.empty(heap, 64), ".");
+    name = buffer.append(heap, name, devtool.base_name(out));
+    name = buffer.append(heap, name, ".src");
+    var status = 1;
+    match open_dir(fs, parent) {
+        DirOpened::Failed(errno) => {
+            devtool.err_line(io, "mcp", parent, ": the directory of --out cannot be opened");
+        }
+        DirOpened::Ok(dd) => {
+            var held = dd;
+            borrow held as &pd in {
+                borrow name as &nb in {
+                    devio.remove_tree(heap, pd, buffer.bytes(nb));
+                    var server_path = buffer.append(heap, buffer.empty(heap, 64), buffer.bytes(nb));
+                    server_path = buffer.append(heap, server_path, "/mcp.cho");
+                    var tools_path = buffer.append(heap, buffer.empty(heap, 64), buffer.bytes(nb));
+                    tools_path = buffer.append(heap, tools_path, "/tools.cho");
+                    var wrote = 0;
+                    borrow server_path as &spb in {
+                        borrow baked as &bb in {
+                            wrote = devio.write_file(heap, pd, buffer.bytes(spb), buffer.bytes(bb));
+                        }
+                    }
+                    borrow tools_path as &tpb in {
+                        if wrote == 0 {
+                            wrote = devio.write_file(heap, pd, buffer.bytes(tpb), text_of_module);
+                        }
+                    }
+                    if wrote != 0 {
+                        devtool.err_line(io, "mcp", buffer.bytes(nb), ": the scratch copy cannot be written");
+                    } else {
+                        var files = buffer.empty(heap, 256);
+                        if len(devtool.dir_name(out)) > 0 {
+                            files = buffer.append(heap, files, devtool.dir_name(out));
+                            files = buffer.push(heap, files, byte_of(47));
+                        }
+                        borrow server_path as &spb in {
+                            files = buffer.append(heap, files, buffer.bytes(spb));
+                        }
+                        files = buffer.push(heap, files, byte_of(10));
+                        if len(devtool.dir_name(out)) > 0 {
+                            files = buffer.append(heap, files, devtool.dir_name(out));
+                            files = buffer.push(heap, files, byte_of(47));
+                        }
+                        borrow tools_path as &tpb in {
+                            files = buffer.append(heap, files, buffer.bytes(tpb));
+                        }
+                        borrow files as &fb in {
+                            if devtool.build(heap, exec, clock, root, io, program, buffer.bytes(fb), out, "mcp: the compiler refused:\n") {
+                                status = 0;
+                            }
+                        }
+                        buffer.drop(heap, files);
+                    }
+                    buffer.drop(heap, server_path);
+                    buffer.drop(heap, tools_path);
+                    devio.remove_tree(heap, pd, buffer.bytes(nb));
+                }
+            }
+            dir_close(held);
+        }
+    }
+    buffer.drop(heap, name);
+    buffer.drop(heap, baked);
+    return status;
+}
+
+// The project is read: what was asked, done.
+fn asked[&h, &g, &f, &x, &c, &d, &i, &s, &t](heap: &!h Heap, args: &g Args, fs: &f Fs(""), exec: &x Exec(""), clock: &c Clock, root: &d Dir, io: &!i Io, psrc: &s [byte], ptape: &t [int], ask: Ask) -> [heap, args, fs_read(""), dir_read, dir_write, file_read, file_write, exec(""), clock, poll, io_write, err_write] int {
+    var build_dir = "build";
+    var bin_dir = default_bin();
+    let (list, tables, count, ok) = definitions(heap, exec, clock, root, io, psrc, ptape, pick(args, ask.build_dir, build_dir), ask.with_run);
+    var status = 1;
+    if ok {
+        borrow list as &lb in {
+            borrow tables as &tb in {
+                if ask.command == command_list() {
+                    io.write_all(io, buffer.bytes(lb));
+                    io.write_all(io, "\n");
+                    status = 0;
+                } else {
+                    let (generated_text, mok) = module_text(heap, io, buffer.bytes(lb), buffer.bytes(tb), count, pick(args, ask.bin, bin_dir));
+                    borrow generated_text as &mb in {
+                        let m = buffer.bytes(mb);
+                        if mok == false {
+                            status = 1;
+                        } else if ask.command == command_print() {
+                            io.write_all(io, m);
+                            status = 0;
+                        } else if ask.command == command_check() {
+                            let (have, errno) = devio.read_file(heap, root, generated_path());
+                            borrow have as &hb in {
+                                if errno == 0 && bytes.equal(buffer.bytes(hb), m) {
+                                    status = 0;
+                                } else {
+                                    devtool.exit_line(io, "mcp: generated/mcp/tools.cho is not what introspect says; run build/dev/mcp");
+                                }
+                            }
+                            buffer.drop(heap, have);
+                        } else if ask.command == command_build() {
+                            status = build_server(heap, fs, exec, clock, root, io, arg(args, ask.cancho), m, arg(args, ask.bin), arg(args, ask.out));
+                        } else if devio.write_file(heap, root, generated_path(), m) == 0 {
+                            status = 0;
+                        } else {
+                            devtool.exit_line(io, "mcp: generated/mcp/tools.cho cannot be written");
+                        }
+                    }
+                    buffer.drop(heap, generated_text);
+                }
+            }
+        }
+    }
+    buffer.drop(heap, list);
+    buffer.drop(heap, tables);
+    return status;
+}
+
+// Argument `at`, or `fallback` when it was not given.
+fn pick[&g](args: &g Args, at: int, fallback: &static [byte]) -> [args] &g [byte] {
+    if at < 0 {
+        return fallback;
+    }
+    return arg(args, at);
+}
+
+fn usage[&i](io: &!i Io) -> [err_write] int {
+    io.error_all(io, "usage: mcp [build] [--bin DIR] [--build-dir DIR] [--out FILE] [--cancho /abs/cancho] [--with run] [--check | --list | --print]   (run in the repository's root)\n");
+    return 2;
+}
+
+fn body[&h, &g, &f, &x, &c, &i](heap: &!h Heap, args: &g Args, fs: &f Fs(""), exec: &x Exec(""), clock: &c Clock, io: &!i Io) -> [heap, args, fs_read(""), dir_read, dir_write, file_read, file_write, exec(""), clock, poll, io_write, err_write] int {
+    var command = command_write();
+    var bin = 0 - 1;
+    var build_dir = 0 - 1;
+    var out = 0 - 1;
+    var cancho = 0 - 1;
+    var with_run = false;
+    var modes = 0;
+    var bad = false;
+    var k = 1;
+    if k < arg_count(args) && bytes.equal(arg(args, k), "build") {
+        command = command_build();
+        modes = 1;
+        k = 2;
+    }
+    while k < arg_count(args) {
+        let a = arg(args, k);
+        let more = k + 1 < arg_count(args);
+        if bytes.equal(a, "--check") {
+            command = command_check();
+            modes = modes + 1;
+        } else if bytes.equal(a, "--list") {
+            command = command_list();
+            modes = modes + 1;
+        } else if bytes.equal(a, "--print") {
+            command = command_print();
+            modes = modes + 1;
+        } else if more && bytes.equal(a, "--with") && bytes.equal(arg(args, k + 1), "run") {
+            with_run = true;
+            k = k + 1;
+        } else if more && bytes.equal(a, "--bin") && bin < 0 {
+            bin = k + 1;
+            k = k + 1;
+        } else if more && bytes.equal(a, "--build-dir") && build_dir < 0 {
+            build_dir = k + 1;
+            k = k + 1;
+        } else if more && bytes.equal(a, "--out") && out < 0 {
+            out = k + 1;
+            k = k + 1;
+        } else if more && bytes.equal(a, "--cancho") && cancho < 0 {
+            cancho = k + 1;
+            k = k + 1;
+        } else {
+            bad = true;
+        }
+        k = k + 1;
+    }
+    if bad || modes > 1 || build_dir >= 0 && len(arg(args, build_dir)) == 0 {
+        return usage(io);
+    }
+    if command == command_build() {
+        if bin < 0 || out < 0 || len(arg(args, out)) == 0 {
+            devtool.exit_line(io, "mcp: build needs --bin and --out");
+            return 1;
+        }
+        if cancho < 0 || len(arg(args, cancho)) == 0 || int_of(arg(args, cancho)[0]) != 47 {
+            devtool.exit_line(io, "mcp: build needs --cancho, the compiler's absolute path");
+            return 1;
+        }
+        if valid_bin(arg(args, bin)) == false {
+            devtool.exit_line(io, "mcp: --bin must be an absolute, normalised directory other than /");
+            return 1;
+        }
+    }
+    let ask = Ask { command: command, bin: bin, build_dir: build_dir, out: out, cancho: cancho, with_run: with_run };
+    var status = 1;
+    match open_dir(fs, ".") {
+        DirOpened::Failed(errno) => {
+            devtool.err_line(io, "mcp", ".", ": the working directory cannot be opened");
+        }
+        DirOpened::Ok(d) => {
+            var held = d;
+            borrow held as &root in {
+                let (proj, pok) = devtool.toml_file(heap, root, io, "mcp", "cancho.toml");
+                if pok {
+                    borrow proj as &pb in {
+                        let (tape, parsed) = devtool.tape_of(heap, buffer.bytes(pb));
+                        borrow tape as &t in {
+                            if parsed {
+                                status = asked(heap, args, fs, exec, clock, root, io, buffer.bytes(pb), contents(t), ask);
+                            }
+                        }
+                        unbox_slice(heap, tape);
+                    }
+                }
+                buffer.drop(heap, proj);
+            }
+            dir_close(held);
+        }
+    }
+    return status;
+}
+
+fn main(world: World) -> [] int {
+    let Split { io, ffi, fs, heap, args, out, ports, clock, signals, exec, tty, camera, mic, speaker } = split(world);
+    // No foreign code, no network, no signals, no devices. The file system (the repository, and the scratch copy
+    // beside --out), the built tools (for introspect) and the compiler as programs, and a clock for their deadline.
+    release(ffi);
+    release(out);
+    release(ports);
+    release(signals);
+    release(tty);
+    release(camera);
+    release(mic);
+    release(speaker);
+    var status = 0;
+    borrow mut heap as &!h in {
+        borrow args as &g in {
+            borrow fs as &f in {
+                borrow exec as &x in {
+                    borrow clock as &c in {
+                        borrow mut io as &!i in {
+                            status = body(h, g, f, x, c, i);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    release(heap);
+    release(args);
+    release(fs);
+    release(exec);
+    release(clock);
+    release(io);
+    return status;
+}

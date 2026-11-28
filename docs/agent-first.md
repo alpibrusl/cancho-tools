@@ -33,7 +33,7 @@ agent in the loop ([cancho#228](https://github.com/alpibrusl/cancho/issues/228))
 | the same input gives the same bytes | `test_determinism.py` (M2) |
 | every rule has a fixture that reaches it; a `retry` repair works when applied and takes no authority | `test_rules.py` (M3) |
 | the operating system failing mid-operation is a tagged refusal, not a crash | `test_faults.py` (M4) |
-| the authority row is the compiler's and within the ceiling | `test_authority.py`, `manifest.py --check` (M6) |
+| the authority row is the compiler's and within the ceiling | `test_authority.py`, `dev/manifest --check` (M6) |
 | writes are atomic, guarded and refuse what they should | `test_guarantees.py`, `test_mutation.py`, `test_confinement.py` |
 | memory is bounded where the tool says so | `test_memory.py` (M9) |
 | the MCP server serves exactly the CLI's bytes, and refuses what is not on its list | `test_mcp.py` |

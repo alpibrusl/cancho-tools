@@ -203,7 +203,7 @@ not built: `--max-bytes` is a memory ceiling the caller should choose, not a num
 
 * **Row:** `write`'s without `io_read`: `args`, `dir_read`, `dir_write`, `err_write`, `file_read`, `file_write`,
   `fs_read("")`, `heap`, `io_write`. No `exec`, `net`, `ffi`, `clock`. `tools.toml` `[archive]` is this and
-  `manifest.py --check` holds it both ways; `test_authority.py` holds it equal to `write`'s less `io_read`.
+  `dev/manifest --check` holds it both ways; `test_authority.py` holds it equal to `write`'s less `io_read`.
 * **Guarantees claimed:** `deterministic` (create writes the same bytes for the same files, and every list is the same)
   and `dry_run` (`--dry-run` makes no mutating call, under `strace`). **Not claimed:** `bounded_memory` (§2), `idempotent`
   (a second extract is `conflict.exists`, which is the point), `requires_precondition`. `atomic` is true of each
@@ -248,13 +248,13 @@ streaming from standard input (a path only; `--stdin` can be added if an asker a
 three costs that are specific to it.** The question is not whether cancho *can* open a socket (it can: `Net`,
 `net_out("host:port")`, `docs/net.md`) but whether the property that defines this repository survives it.
 
-**Why not in this repository.** `scripts/manifest.py` has `FORBIDDEN = {"ffi", "net_out", "net_in", "clock"}` and
+**Why not in this repository.** `dev/manifest.cho` forbids `ffi`, `net_out`, `net_in` and `clock` and
 `tools.toml` says "No tool may hold ffi, net_out, net_in or clock". The README sells "no network" as a checked
 property of nine binaries. A tenth that holds `net_out` changes what the sentence "none of these tools can reach the
 network" means for the whole set, in every deployment. A separate repository (the way `cancho-table` is outside the
 count, `docs/next-tools.md` §5) keeps that sentence true here and lets the network tier have its own ceiling file,
 its own conformance (SSRF, redirects, credentials), and its own review cadence. Recommendation: `cancho-net` (a name,
-not a decision), reusing this package's `contract/` through the published package (`scripts/package.py`).
+not a decision), reusing this package's `contract/` through the published package (`dev/package.cho`).
 
 **What cancho gives that C does not (read, not measured).**
 

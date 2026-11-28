@@ -8,7 +8,7 @@ module toolbox.describe;
 // Nothing here is written twice: the flags come from the table the parser
 // reads (`toolbox.cli`), the rules and their exit codes from the shared
 // catalogue (`toolbox.rules`), and the authority from the compiler's own
-// report, embedded by the build (D12, `scripts/manifest.py`). The ACLI
+// report, embedded by the build (D12, `dev/manifest.cho`). The ACLI
 // SDK's skill generator is not used: it hard-codes an exit-code table that
 // does not describe a tool (cancho `docs/agent-cli.md` §3).
 

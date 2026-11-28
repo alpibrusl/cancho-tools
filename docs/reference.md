@@ -529,7 +529,7 @@ python3 scripts/toolbench.py --tool seek --size 64MiB    # measure on your machi
 `contract/` (argument parsing, errors, path confinement, self-description) is
 published as a cancho package, one store per module, committed in
 `.cancho-vcs/` and checked against the sources in CI
-(`scripts/package.py --check`). A project that builds more tools on it names
+(`build/dev/package --check`, below). A project that builds more tools on it names
 each module it imports:
 
 ```toml
@@ -590,28 +590,36 @@ Their tests are `tests/sort_test.cho`, the program `tests/extension/ext.cho`
 contract/           the shared package: rules, fail, out, cli, path, place (open
                     beneath --root), lines, text, sha, atomic, limit, sort, describe
 tools/<tool>/       one program per tool
-generated/<tool>/   the embedded manifest (written by scripts/manifest.py)
+generated/<tool>/   the embedded manifest (written by dev/manifest)
 manifests/          each tool's authority, as the compiler reports it
 schemas/            one JSON Schema per tool (written by scripts/schemas.py)
 tools.toml          the authority ceiling a person writes and reviews
 tests/*.cho          unit tests of the contract
 tests/conformance/  the conformance gates, run against the built binaries
-scripts/            manifest.py, schemas.py, variant.py, toolbench.py, site.py
+dev/                manifest.cho, package.cho (and dev/lib/): the generated files, in cancho
+scripts/            schemas.py, variant.py, toolbench.py, site.py
 ```
 
 The checks CI runs, in order:
 
 ```sh
-cancho fmt --check contract tools tests generated
+cancho fmt --check contract tools tests generated server dev
 cancho build
 cancho test
+mkdir -p build/dev; for p in manifest package; do cancho build dev/$p.cho dev/lib/*.cho contract/*.cho --std -o build/dev/$p; done
 python3 scripts/schemas.py --check      # schemas are generated, not edited
-python3 scripts/manifest.py --check     # authority = the compiler's, embedded, within tools.toml
+build/dev/manifest --cancho "$(command -v cancho)" --check   # authority = the compiler's, embedded, within tools.toml
+build/dev/package --cancho "$(command -v cancho)" --check    # .cancho-vcs = what `vcs publish --dir contract` writes
 python3 -m unittest discover -s tests/conformance -v   # needs jsonschema, jq, strace, ripgrep, cc
 ```
 
-After changing a tool's code, run `python3 scripts/manifest.py` to
-regenerate its manifest, then `cancho build` to embed it. A change that
+After changing a tool's code, run `build/dev/manifest --cancho "$(command -v cancho)"` to
+regenerate its manifest, then `cancho build` to embed it; after changing `contract/`, run
+`build/dev/package --cancho "$(command -v cancho)"` first, to republish the store. Both are cancho
+programs that run in the repository's root and take the compiler as an absolute path (a cancho
+program has no environment, so no `PATH`); they read `cancho.toml` and `tools.toml` with
+`dev/lib/toml.cho`, which reads the part of TOML these files use and refuses anything else with
+its line. A change that
 needs a new effect fails the check until `tools.toml` allows it.
 
 The conformance gates check:

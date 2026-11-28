@@ -1,7 +1,7 @@
 """M6 -- the authority a tool reports is the compiler's, within its ceiling,
 and every label it holds has a row in the lex-os bridge table.
 
-scripts/manifest.py --check does D12's three checks (the committed record
+dev/manifest --check does D12's three checks (the committed record
 equals a fresh derivation; the binary prints it; it is within tools.toml).
 The bridge itself (D13) belongs in lex-os (alpibrusl/lex-os#122); what this
 repository can check is that the table the bridge must implement is total
@@ -13,6 +13,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 
 from harness import ADDED, EVERY, ROOT, TOOLS, introspect
@@ -55,9 +56,15 @@ READ_ONLY = {"seek", "peek", "jsonq", "tally", "hash", "list"}
 
 class Authority(unittest.TestCase):
     def test_manifest_check_passes(self):
-        compiler = os.environ.get("CANCHO", "cancho")
-        self.assertTrue(shutil.which(compiler), "M6 needs the compiler: put cancho on PATH or set CANCHO")
-        p = subprocess.run([sys.executable, str(ROOT / "scripts" / "manifest.py"), "--check"], capture_output=True, text=True)
+        compiler = shutil.which(os.environ.get("CANCHO", "cancho"))
+        self.assertTrue(compiler, "M6 needs the compiler: put cancho on PATH or set CANCHO")
+        with tempfile.TemporaryDirectory() as tmp:
+            program = os.path.join(tmp, "manifest")
+            built = subprocess.run([compiler, "build", "dev/manifest.cho", *sorted(str(p.relative_to(ROOT)) for p in (ROOT / "dev" / "lib").glob("*.cho")),
+                                    *sorted(str(p.relative_to(ROOT)) for p in (ROOT / "contract").glob("*.cho")), "--std", "-o", program],
+                                   cwd=ROOT, capture_output=True, text=True)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            p = subprocess.run([program, "--cancho", os.path.abspath(compiler), "--check"], cwd=ROOT, capture_output=True, text=True)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
 
     def test_bridge_table_is_total_for_every_label_held(self):

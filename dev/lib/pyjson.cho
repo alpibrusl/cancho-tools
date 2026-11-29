@@ -8,7 +8,8 @@ import std.utf8;
 // `dev.pyjson` -- a parsed JSON document written back the way Python's `json.dumps` writes it with
 // `ensure_ascii=True` (its default), so that the files `dev/manifest` writes are byte for byte the files
 // `scripts/manifest.py` wrote: `pretty` is `json.dumps(v, indent=2)` and `compact` is
-// `json.dumps(v, separators=(",", ":"))`.
+// `json.dumps(v, separators=(",", ":"))`. `put_value` writes the other forms `dev/site` and `dev/demo_race` need:
+// Python's default separators (`", "`, `": "`) on one line, and `ensure_ascii=False`.
 //
 // What Python does and this does too: keys in their order, `": "` and `", "` only in the indented form, an
 // empty array `[]` and an empty object `{}` on one line, every string escaped with `\"`, `\\`, `\n`, `\r`,
@@ -64,6 +65,24 @@ fn put_u[&h](heap: &!h Heap, out: buffer.Buffer, unit: int) -> [heap] buffer.Buf
 
 // A decoded string, quoted and escaped as Python's `ensure_ascii` encoder does. 0, or `err_utf8`.
 pub fn put_text[&h, &t](heap: &!h Heap, out: buffer.Buffer, text: &t [byte]) -> [heap] (buffer.Buffer, int) {
+    return put_text_as(heap, out, text, true);
+}
+
+// The styles of `put_value`: `ascii` escapes every code point past ASCII (Python's default, `ensure_ascii=True`),
+// `spaced` writes `", "` and `": "` in the one-line form (Python's default separators, where `compact` is
+// `separators=(",", ":")`). Added together.
+pub fn ascii() -> [] int {
+    return 1;
+}
+
+pub fn spaced() -> [] int {
+    return 2;
+}
+
+// A decoded string, quoted and escaped as Python's encoder does: with `ascii` true as `ensure_ascii=True`, else as
+// `ensure_ascii=False`, which escapes only `"`, `\` and the control bytes and writes the rest as it is. 0, or
+// `err_utf8`.
+pub fn put_text_as[&h, &t](heap: &!h Heap, out: buffer.Buffer, text: &t [byte], ascii: bool) -> [heap] (buffer.Buffer, int) {
     var b = buffer.push(heap, out, byte_of(34));
     var at = 0;
     var bad = 0;
@@ -84,14 +103,14 @@ pub fn put_text[&h, &t](heap: &!h Heap, out: buffer.Buffer, text: &t [byte]) -> 
                     b = buffer.append(heap, b, "\\b");
                 } else if point == 12 {
                     b = buffer.append(heap, b, "\\f");
-                } else if point < 32 || point > 126 && point < 65536 {
+                } else if point < 32 || ascii && point > 126 && point < 65536 {
                     b = put_u(heap, b, point);
-                } else if point >= 65536 {
+                } else if ascii && point >= 65536 {
                     let v = point - 65536;
                     b = put_u(heap, b, 55296 + (v >> 10));
                     b = put_u(heap, b, 56320 + (v & 1023));
                 } else {
-                    b = buffer.push(heap, b, byte_of(point));
+                    b = buffer.append(heap, b, text[at..at + width]);
                 }
                 at = at + width;
             }
@@ -104,9 +123,9 @@ pub fn put_text[&h, &t](heap: &!h Heap, out: buffer.Buffer, text: &t [byte]) -> 
 }
 
 // The string at node `i`, decoded and written.
-fn put_string_node[&h, &s, &t](heap: &!h Heap, out: buffer.Buffer, src: &s [byte], tape: &t [int], i: int) -> [heap] (buffer.Buffer, int) {
+fn put_string_node[&h, &s, &t](heap: &!h Heap, out: buffer.Buffer, src: &s [byte], tape: &t [int], i: int, ascii: bool) -> [heap] (buffer.Buffer, int) {
     if json.string_plain(tape, i) {
-        return put_text(heap, out, json.string_view(src, tape, i));
+        return put_text_as(heap, out, json.string_view(src, tape, i), ascii);
     }
     let n = json.string_length(src, tape, i);
     let tmp = box_slice(heap, n + 1, byte_of(0));
@@ -119,7 +138,7 @@ fn put_string_node[&h, &s, &t](heap: &!h Heap, out: buffer.Buffer, src: &s [byte
     borrow tmp as &r in {
         let all = contents(r);
         buffer.drop(heap, result);
-        let (rb, rc) = put_text(heap, out, all[0..got]);
+        let (rb, rc) = put_text_as(heap, out, all[0..got], ascii);
         result = rb;
         code = rc;
     }
@@ -185,6 +204,13 @@ fn indent[&h](heap: &!h Heap, out: buffer.Buffer, level: int) -> [heap] buffer.B
 // Node `i` written into `out`: `level` is the depth for the indented form, -1 for the compact one.
 // Answers the buffer and 0 or an error code; on an error the buffer holds a prefix and is not the answer.
 pub fn put_node[&h, &s, &t](heap: &!h Heap, out: buffer.Buffer, src: &s [byte], tape: &t [int], i: int, level: int) -> [heap] (buffer.Buffer, int) {
+    return put_value(heap, out, src, tape, i, level, ascii());
+}
+
+// `put_node` in a `style` (`ascii` and `spaced`, added).
+pub fn put_value[&h, &s, &t](heap: &!h Heap, out: buffer.Buffer, src: &s [byte], tape: &t [int], i: int, level: int, style: int) -> [heap] (buffer.Buffer, int) {
+    let as_ascii = style % 2 == 1;
+    let with_spaces = style / 2 % 2 == 1;
     let k = json.kind(tape, i);
     if k == json.kind_null() {
         return (buffer.append(heap, out, "null"), 0);
@@ -202,7 +228,7 @@ pub fn put_node[&h, &s, &t](heap: &!h Heap, out: buffer.Buffer, src: &s [byte], 
         return (out, err_float());
     }
     if k == json.kind_string() {
-        return put_string_node(heap, out, src, tape, i);
+        return put_string_node(heap, out, src, tape, i, as_ascii);
     }
     let n = json.count(tape, i);
     let object = k == json.kind_object();
@@ -221,6 +247,9 @@ pub fn put_node[&h, &s, &t](heap: &!h Heap, out: buffer.Buffer, src: &s [byte], 
     while x < n && bad == 0 {
         if x > 0 {
             b = buffer.push(heap, b, byte_of(44));
+            if level < 0 && with_spaces {
+                b = buffer.push(heap, b, byte_of(32));
+            }
         }
         if level >= 0 {
             b = indent(heap, b, level + 1);
@@ -230,22 +259,22 @@ pub fn put_node[&h, &s, &t](heap: &!h Heap, out: buffer.Buffer, src: &s [byte], 
             deeper = level + 1;
         }
         if object {
-            let (kb, kc) = put_string_node(heap, b, src, tape, j);
+            let (kb, kc) = put_string_node(heap, b, src, tape, j, as_ascii);
             b = kb;
             bad = kc;
-            if level >= 0 {
+            if level >= 0 || with_spaces {
                 b = buffer.append(heap, b, ": ");
             } else {
                 b = buffer.push(heap, b, byte_of(58));
             }
             if bad == 0 {
-                let (vb, vc) = put_node(heap, b, src, tape, j + 1, deeper);
+                let (vb, vc) = put_value(heap, b, src, tape, j + 1, deeper, style);
                 b = vb;
                 bad = vc;
             }
             j = json.skip(tape, j + 1);
         } else {
-            let (vb, vc) = put_node(heap, b, src, tape, j, deeper);
+            let (vb, vc) = put_value(heap, b, src, tape, j, deeper, style);
             b = vb;
             bad = vc;
             j = json.skip(tape, j);

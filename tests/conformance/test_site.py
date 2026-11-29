@@ -1,4 +1,4 @@
-"""The project site (scripts/site.py): the front page is generated from the built tools, and what it shows is theirs.
+"""The project site (dev/site.cho): the front page is generated from the built tools, and what it shows is theirs.
 
 Checks that nothing in the page is a placeholder, that every local link and asset exists, that the session the page
 replays is the one the tools print (the stale write is refused with the rule, exit 5, and nothing is lost), and that the
@@ -8,13 +8,11 @@ import json
 import pathlib
 import re
 import subprocess
-import sys
 import tempfile
 import unittest
 
-from harness import BIN, ROOT
-
-SITE_PY = ROOT / "scripts" / "site.py"
+import devprog
+from harness import BIN
 
 
 class Site(unittest.TestCase):
@@ -22,7 +20,7 @@ class Site(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
         cls.out = pathlib.Path(cls.tmp.name) / "site"
-        r = subprocess.run([sys.executable, str(SITE_PY), "--build", str(BIN), "--out", str(cls.out)], capture_output=True, text=True)
+        r = devprog.call("site", "--build", str(BIN.resolve()), "--out", str(cls.out))
         assert r.returncode == 0, r.stderr
         cls.index = (cls.out / "index.html").read_text()
 

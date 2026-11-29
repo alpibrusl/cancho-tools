@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Record the landing page's demo as docs/assets/demo.{mp4,webm,poster.jpg}.
 
-The recording is of the generated page, so run it after `scripts/site.py`; it is a
+The recording is of the generated page, so run it after `build/dev/site`; it is a
 file kept in the repository (not made by CI), and the page says it is a recording.
 
     python3 scripts/record_demo.py [--site site] [--out docs/assets]

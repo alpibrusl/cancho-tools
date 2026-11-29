@@ -1,0 +1,1018 @@
+edition 12;
+module dev.landing;
+
+import std.buffer;
+import std.bytes;
+import std.dirs;
+import std.json;
+import dev.devio;
+import dev.devtool;
+import dev.page;
+import dev.pyjson;
+import dev.race;
+import dev.text;
+
+// `dev.landing` -- the front page of `dev/site` (scripts/site.py's `landing_page`): a designed page,
+// docs/landing/landing.html, whose demo, matrix and numbers come from the built tools. The demo is the
+// two-agents-one-file race, run with the tools in a scratch directory (build/.site.tmp) and replayed by the page's
+// script from `window.CFLOW`; the matrix is each tool's authority as its `introspect` reports it.
+//
+// `tools` below is the JSON array of every tool's `introspect`, in cancho.toml's order (`src` parsed onto `tape`).
+
+// What each tool replaces and how it is put to a reader: the one hand-kept table of the front page (`BLURBS`).
+fn blurb[&n](name: &n [byte]) -> [] (&static [byte], &static [byte]) {
+    if bytes.equal(name, "seek") {
+        return ("grep -F", "Find literal text in files. A stream of matches, with a cursor when it is cut short.");
+    }
+    if bytes.equal(name, "list") {
+        return ("ls, find, tree", "The entries beneath a directory, sorted and depth-bounded. Links are never followed.");
+    }
+    if bytes.equal(name, "peek") {
+        return ("sed -n, head, tail", "A range of lines or bytes, with numbers and a cursor to carry on from.");
+    }
+    if bytes.equal(name, "jsonq") {
+        return ("jq", "One value from one strict JSON document, by RFC 6901 pointer.");
+    }
+    if bytes.equal(name, "tally") {
+        return ("sort | uniq -c", "Distinct lines or fields, counted and ranked.");
+    }
+    if bytes.equal(name, "hash") {
+        return ("sha256sum", "SHA-256 or SHA-512 of files of any size, and --verify.");
+    }
+    if bytes.equal(name, "write") {
+        return ("cp, >, tee", "Replace a file atomically, only if it holds what you say it does.");
+    }
+    if bytes.equal(name, "replace") {
+        return ("sed -i", "Replace exact text an expected number of times, atomically.");
+    }
+    if bytes.equal(name, "move") {
+        return ("mv", "Rename a file or directory in place, never over an existing name.");
+    }
+    if bytes.equal(name, "archive") {
+        return ("tar, gzip, zip", "List, extract and create tar, zip, gzip and zstd; read bzip2 and xz. Checked whole before a file is written.");
+    }
+    return ("exec, timeout", "Opt-in. Start one program from a fixed directory with exact arguments, a fixed environment, a deadline and an output cap.");
+}
+
+// The order of the front page: reads first, then what changes things (`SHOWN`).
+pub fn shown() -> [] &static [byte] {
+    return "seek\nlist\npeek\njsonq\ntally\nhash\nwrite\nreplace\nmove\narchive\nrun";
+}
+
+// The element of the array `tools` whose `tool` is `name`, or -1.
+pub fn tool_node[&s, &t, &n](src: &s [byte], tape: &t [int], name: &n [byte]) -> [] int {
+    var j = 1;
+    var k = 0;
+    while k < json.count(tape, 0) {
+        if json.string_equals(src, tape, json.get(src, tape, j, "tool"), name) {
+            return j;
+        }
+        j = json.skip(tape, j);
+        k = k + 1;
+    }
+    return 0 - 1;
+}
+
+// The second `-`-separated part of the tool's reversibility (`cheap`, `bounded` or `consequential`).
+fn kind_of[&h, &s, &t](heap: &!h Heap, src: &s [byte], tape: &t [int], d: int) -> [heap] buffer.Buffer {
+    let rev = devtool.text_of(heap, src, tape, json.get(src, tape, d, "reversibility"));
+    var out = buffer.empty(heap, 16);
+    borrow rev as &rb in {
+        out = buffer.append(heap, out, bytes.field(buffer.bytes(rb), 45, 2));
+    }
+    buffer.drop(heap, rev);
+    return out;
+}
+
+// Does the tool at `d` hold an authority label named one of the `,`-joined `names`? With `names` empty: one that
+// reaches the network (`^(net|tcp|udp|sock|conn|listen|dns|http)`).
+fn has_label[&s, &t, &n](src: &s [byte], tape: &t [int], d: int, names: &n [byte]) -> [] bool {
+    let labels = race.node_at(src, tape, d, "authority/labels");
+    if labels < 0 {
+        return false;
+    }
+    var j = labels + 1;
+    var k = 0;
+    while k < json.count(tape, labels) {
+        let name = json.string_view(src, tape, json.get(src, tape, j, "name"));
+        if len(names) == 0 {
+            let nets = "net,tcp,udp,sock,conn,listen,dns,http";
+            var x = 1;
+            while x <= 8 {
+                if bytes.starts_with(name, bytes.field(nets, 44, x)) {
+                    return true;
+                }
+                x = x + 1;
+            }
+        } else {
+            var x = 1;
+            while x <= bytes.count_byte(names, 44) + 1 {
+                if bytes.equal(name, bytes.field(names, 44, x)) {
+                    return true;
+                }
+                x = x + 1;
+            }
+        }
+        j = json.skip(tape, j);
+        k = k + 1;
+    }
+    return false;
+}
+
+fn col_title(c: int) -> [] &static [byte] {
+    return devtool.entry("reads files\nreads stdin\nchanges files\nstarts programs\nreads the clock\nuses the network", c);
+}
+
+fn col_effects(c: int) -> [] &static [byte] {
+    return devtool.entry("file_read,dir_read\nio_read\nfile_write,dir_write\nexec\nclock\n", c);
+}
+
+// How many of the tools can reach the network.
+fn networked[&s, &t](src: &s [byte], tape: &t [int]) -> [] int {
+    var n = 0;
+    var j = 1;
+    var k = 0;
+    while k < json.count(tape, 0) {
+        if has_label(src, tape, j, "") {
+            n = n + 1;
+        }
+        j = json.skip(tape, j);
+        k = k + 1;
+    }
+    return n;
+}
+
+// The authority matrix (`authority_matrix`'s table), appended.
+fn matrix[&h, &s, &t](heap: &!h Heap, out: buffer.Buffer, src: &s [byte], tape: &t [int]) -> [heap] buffer.Buffer {
+    var b = buffer.append(heap, out, "<table><thead><tr><th>tool</th>");
+    var c = 0;
+    while c < 6 {
+        b = buffer.append(heap, b, "<th>");
+        b = buffer.append(heap, b, col_title(c));
+        b = buffer.append(heap, b, "</th>");
+        c = c + 1;
+    }
+    b = buffer.append(heap, b, "<th>if it goes wrong</th></tr></thead><tbody>");
+    var k = 0;
+    while k < devtool.entries(shown()) {
+        let name = devtool.entry(shown(), k);
+        let d = tool_node(src, tape, name);
+        b = buffer.append(heap, b, "<tr");
+        if bytes.equal(name, "run") {
+            b = buffer.append(heap, b, " class=opt");
+        }
+        b = buffer.append(heap, b, "><td><a href=\"");
+        b = buffer.append(heap, b, name);
+        b = buffer.append(heap, b, ".html\">");
+        b = buffer.append(heap, b, name);
+        b = buffer.append(heap, b, "</a></td>");
+        c = 0;
+        while c < 6 {
+            let effs = col_effects(c);
+            let on = has_label(src, tape, d, effs);
+            b = buffer.append(heap, b, "<td><span class=\"dot ");
+            if len(effs) == 0 && on {
+                b = buffer.append(heap, b, "x");
+            } else if on {
+                b = buffer.append(heap, b, "on");
+            }
+            b = buffer.append(heap, b, "\" title=\"");
+            b = text.escape(heap, b, col_title(c), true);
+            var yes = "no";
+            if on {
+                yes = "yes";
+            }
+            b = buffer.append(heap, b, ": ");
+            b = buffer.append(heap, b, yes);
+            b = buffer.append(heap, b, "\"></span><span class=\"sr\" hidden>");
+            b = buffer.append(heap, b, yes);
+            b = buffer.append(heap, b, "</span></td>");
+            c = c + 1;
+        }
+        let kind = kind_of(heap, src, tape, d);
+        b = buffer.append(heap, b, "<td><span class=\"rev ");
+        borrow kind as &kb in {
+            b = buffer.append(heap, b, buffer.bytes(kb));
+        }
+        buffer.drop(heap, kind);
+        b = buffer.append(heap, b, "\">");
+        b = page.esc(heap, b, src, tape, d, "reversibility", true);
+        b = buffer.append(heap, b, "</span></td></tr>");
+        k = k + 1;
+    }
+    return buffer.append(heap, b, "</tbody></table>");
+}
+
+fn matrix_note[&h](heap: &!h Heap, out: buffer.Buffer, n_net: int) -> [heap] buffer.Buffer {
+    var b = buffer.append(heap, out, "Dots are what the compiler found each program may do; a row is read from the binary's own <code>introspect</code>. ");
+    if n_net == 0 {
+        b = buffer.append(heap, b, "None of them can reach the network. ");
+    } else {
+        b = buffer.push_nat(heap, b, n_net);
+        b = buffer.append(heap, b, " of them can reach the network. ");
+    }
+    return buffer.append(heap, b, "<code>run</code> is opt-in and the only one that starts programs or reads the clock. Not shown: how much of each it may touch (every label is bounded; see a tool's page).");
+}
+
+// README's "How fast" rows (`SPEED`): the tool, then `name seconds` pairs, the cancho tool's first, joined by `,`;
+// and the strings that must still be in README, `|`-joined.
+fn speed(k: int) -> [] (&static [byte], &static [byte], &static [byte]) {
+    if k == 0 {
+        return ("seek", "seek 0.49,grep 0.51,rg 0.39", "**0.49 s**|0.51 s|0.39 s");
+    }
+    if k == 1 {
+        return ("peek", "peek 0.08,sed+wc 0.13", "**0.08 s**|0.13 s");
+    }
+    if k == 2 {
+        return ("tally", "tally 0.16,cut|sort|uniq 0.68", "**0.16 s**|0.68 s");
+    }
+    if k == 3 {
+        return ("jsonq", "jsonq 0.14,jq 0.73", "**0.14 s**|0.73 s");
+    }
+    if k == 4 {
+        return ("list", "list 0.144,find 0.146", "**0.144 s**|0.146 s");
+    }
+    return ("hash", "hash 0.52,sha256sum 0.17", "0.52 s|0.17 s");
+}
+
+// A time's text (`0.49`) in thousandths of a second.
+fn millis[&t](t: &t [byte]) -> [] int {
+    var whole = 0;
+    var frac = 0;
+    var places = 0 - 1;
+    var k = 0;
+    while k < len(t) {
+        let c = int_of(t[k]);
+        if c == 46 {
+            places = 0;
+        } else if places < 0 {
+            whole = whole * 10 + c - 48;
+        } else if places < 3 {
+            frac = frac * 10 + c - 48;
+            places = places + 1;
+        }
+        k = k + 1;
+    }
+    while places < 3 {
+        frac = frac * 10;
+        places = places + 1;
+    }
+    return whole * 1000 + frac;
+}
+
+// The pair `n` (from 1) of a `speed` row: its name and its time's text (the name may hold a space-free `|`).
+fn pair[&r](row: &r [byte], n: int) -> [] (&r [byte], &r [byte]) {
+    let p = bytes.field(row, 44, n);
+    var k = len(p) - 1;
+    while k > 0 && int_of(p[k]) != 32 {
+        k = k - 1;
+    }
+    return (p[0..k], p[k + 1..len(p)]);
+}
+
+// `f"{v / top * 100:.1f}"` for times in thousandths, rounded half to even.
+fn percent[&h](heap: &!h Heap, out: buffer.Buffer, v: int, top: int) -> [heap] buffer.Buffer {
+    let scaled = v * 1000;
+    var tenths = scaled / top;
+    let rest = scaled % top;
+    if rest * 2 > top || rest * 2 == top && tenths % 2 == 1 {
+        tenths = tenths + 1;
+    }
+    let b = buffer.push_nat(heap, out, tenths / 10);
+    return buffer.push_nat(heap, buffer.push(heap, b, byte_of(46)), tenths % 10);
+}
+
+// The speed bars (`speed_bars`), appended; false (and the needle that is missing) when README no longer says one.
+fn bars[&h, &r](heap: &!h Heap, out: buffer.Buffer, readme: &r [byte]) -> [heap] (buffer.Buffer, &static [byte]) {
+    var k = 0;
+    while k < 6 {
+        let (tool, row, needles) = speed(k);
+        var x = 1;
+        while x <= bytes.count_byte(needles, 124) + 1 {
+            if race.holds(readme, bytes.field(needles, 124, x)) == false {
+                return (out, bytes.field(needles, 124, x));
+            }
+            x = x + 1;
+        }
+        k = k + 1;
+    }
+    var b = buffer.append(heap, out, "<h3>Time to answer, 64 MiB (shorter is faster)</h3>");
+    k = 0;
+    while k < 6 {
+        let (tool, row, needles) = speed(k);
+        let count = bytes.count_byte(row, 44) + 1;
+        var top = 0;
+        var n = 1;
+        while n <= count {
+            let (name, secs) = pair(row, n);
+            if millis(secs) > top {
+                top = millis(secs);
+            }
+            n = n + 1;
+        }
+        b = buffer.append(heap, b, "<div class=\"brow\"><span>");
+        b = buffer.append(heap, b, tool);
+        b = buffer.append(heap, b, "</span><div class=\"tr\">");
+        n = 1;
+        while n <= count {
+            let (name, secs) = pair(row, n);
+            b = buffer.append(heap, b, "<div class=\"bar1");
+            if n > 1 {
+                b = buffer.append(heap, b, " inc");
+            }
+            b = buffer.append(heap, b, "\" style=\"--w:");
+            b = percent(heap, b, millis(secs), top);
+            b = buffer.append(heap, b, "%\"><span>");
+            b = buffer.append(heap, b, name);
+            b = buffer.push(heap, b, byte_of(32));
+            b = buffer.append(heap, b, secs);
+            b = buffer.append(heap, b, " s</span></div>");
+            n = n + 1;
+        }
+        b = buffer.append(heap, b, "</div></div>");
+        k = k + 1;
+    }
+    return (b, "");
+}
+
+fn prompt[&h](heap: &!h Heap, out: buffer.Buffer) -> [heap] buffer.Buffer {
+    var b = out;
+    b = buffer.append(heap, b, "Try cancho-tools on one small task. Work in a new empty directory, never use sudo, and report honestly: do not retry a failing command in a loop and do not hide a failure.\n");
+    b = buffer.append(heap, b, "\n");
+    b = buffer.append(heap, b, "1. Check that git, cargo (Rust) and clang exist. If one is missing, stop and tell me which; do not install system packages yourself.\n");
+    b = buffer.append(heap, b, "2. Get the sources and build, as the Quick start of the README says:\n");
+    b = buffer.append(heap, b, "   git clone https://github.com/alpibrusl/cancho\n");
+    b = buffer.append(heap, b, "   git clone https://github.com/alpibrusl/cancho-tools && cd cancho-tools\n");
+    b = buffer.append(heap, b, "   REV=$(sed -n 's/^cancho *= *\"\\([0-9a-f]*\\)\".*/\\1/p' cancho.toml)\n");
+    b = buffer.append(heap, b, "   (cd ../cancho && git fetch -q origin && git checkout \"$REV\" && cargo build --release -p cancho)\n");
+    b = buffer.append(heap, b, "   export PATH=$PWD/../cancho/target/release:$PWD/build:$PATH\n");
+    b = buffer.append(heap, b, "   cancho build\n");
+    b = buffer.append(heap, b, "3. Ask a tool what it is: `seek introspect` (JSON: flags, rules, exit codes, authority).\n");
+    b = buffer.append(heap, b, "4. Reproduce the race on a scratch file, with the tools only:\n");
+    b = buffer.append(heap, b, "   printf 'shopping list\\n' > notes.txt\n");
+    b = buffer.append(heap, b, "   hash --root . notes.txt                          # note the hex: H1\n");
+    b = buffer.append(heap, b, "   printf 'shopping list\\n- milk\\n'  | write --root . --if-sha256 H1 --stdin notes.txt   # expect changed:true\n");
+    b = buffer.append(heap, b, "   printf 'shopping list\\n- bread\\n' | write --root . --if-sha256 H1 --stdin notes.txt   # expect exit 5, rule precondition.hash-mismatch\n");
+    b = buffer.append(heap, b, "   Read actual_sha256 from the refusal's detail, re-apply both lines and retry with that hash.\n");
+    b = buffer.append(heap, b, "5. Tell me: the exit status and the `rule` of the refusal in step 4, the final contents of notes.txt, and anything that failed, with the exact error.\n");
+    b = buffer.append(heap, b, "Docs: README.md, docs/reference.md, docs/agent-first.md.");
+    return b;
+}
+
+// --- The replayed session (`real_flow`) ---------------------------------------------------------------------------
+//
+// The session is written below as a template: JSON with a backtick for `"`, and `@1` .. `@6` for what the tools
+// printed (each already JSON); it is parsed and written as Python's `json.dumps(flow)` writes it.
+
+fn first_state() -> [] &static [byte] {
+    return "{`file`:[[`shopping list`,``]],`a`:[[`read notes.txt`,``]],`b`:[[`read notes.txt`,``]],`verdict`:[`Both agents have read the file.`,``]}";
+}
+
+fn plain_lost() -> [] &static [byte] {
+    return "{`file`:[[`shopping list`,``],[`- milk (agent A)`,`gone`],[`- bread (agent B)`,`b`]],`a`:[[`read notes.txt`,``],[`write: ok`,`ok`]],`b`:[[`read notes.txt`,``],[`write: ok`,`ok`]],`verdict`:[`Agent A's line is gone, and nobody was told.`,`bad`]}";
+}
+
+fn guarded_both() -> [] &static [byte] {
+    return "{`file`:[[`shopping list`,``],[`- milk (agent A)`,`a`],[`- bread (agent B)`,`b`]],`a`:[[`read, hash H1`,``],[`write if H1: ok`,`ok`]],`b`:[[`read, hash H1`,``],[`write if H1: refused`,`bad`],[`re-read, hash H2`,``],[`write if H2: ok`,`ok`]],`verdict`:[`Both lines kept. B was told why, and what changed.`,`ok`]}";
+}
+
+fn flow_template[&h](heap: &!h Heap) -> [heap] buffer.Buffer {
+    var b = buffer.append(heap, buffer.empty(heap, 8192), "{`plain`:{`start`:");
+    b = buffer.append(heap, b, first_state());
+    b = buffer.append(heap, b, ",`items`:[{`l`:[`d`,`$ printf 'shopping list\\\\n- milk (agent A)\\\\n'  > notes.txt   # agent A`],`s`:{`file`:[[`shopping list`,``],[`- milk (agent A)`,`a`]],`a`:[[`read notes.txt`,``],[`write: ok`,`ok`]],`b`:[[`read notes.txt`,``]],`verdict`:[`Agent A wrote its line.`,``]}},");
+    b = buffer.append(heap, b, "{`l`:[`d`,`$ printf 'shopping list\\\\n- bread (agent B)\\\\n' > notes.txt   # agent B`],`s`:");
+    b = buffer.append(heap, b, plain_lost());
+    b = buffer.append(heap, b, "},{`l`:[`d`,`$ cat notes.txt`]},@5]},`guarded`:{`start`:");
+    b = buffer.append(heap, b, first_state());
+    b = buffer.append(heap, b, ",`items`:[{`l`:[`d`,`$ hash --root . notes.txt                 # A and B both read it: H1 is its hash`],`s`:{`file`:[[`shopping list`,``]],`a`:[[`read notes.txt, hash H1`,``]],`b`:[[`read notes.txt, hash H1`,``]],`verdict`:[`Both agents hold the hash of what they read.`,``]}},");
+    b = buffer.append(heap, b, "{`l`:[`a`,@1]},{`l`:[`d`,`$ … | write --root . --if-sha256 H1 --stdin notes.txt   # agent A adds its line`]},");
+    b = buffer.append(heap, b, "{`l`:[`a`,@2],`s`:{`file`:[[`shopping list`,``],[`- milk (agent A)`,`a`]],`a`:[[`read, hash H1`,``],[`write if H1: ok`,`ok`]],`b`:[[`read, hash H1`,``]],`verdict`:[`Agent A's write went through.`,``]}},");
+    b = buffer.append(heap, b, "{`l`:[`d`,`$ … | write --root . --if-sha256 H1 --stdin notes.txt   # agent B, stale`]},{`l`:[`b`,@3]},");
+    b = buffer.append(heap, b, "{`l`:[`d`,`# exit status 5`],`s`:{`file`:[[`shopping list`,``],[`- milk (agent A)`,`a`]],`a`:[[`read, hash H1`,``],[`write if H1: ok`,`ok`]],`b`:[[`read, hash H1`,``],[`write if H1: refused`,`bad`],[`the refusal says what changed: H2`,``]],`verdict`:[`Agent B was refused, and nothing was lost.`,`ok`]}},");
+    b = buffer.append(heap, b, "{`l`:[`d`,`$ … | write --root . --if-sha256 H2 --stdin notes.txt   # agent B re-reads (H2 came with the refusal), re-applies, retries`]},");
+    b = buffer.append(heap, b, "{`l`:[`a`,@4],`s`:");
+    b = buffer.append(heap, b, guarded_both());
+    return buffer.append(heap, b, "},{`l`:[`d`,`$ cat notes.txt`]},@6]}}");
+}
+
+// The template with its backticks as `"` and `@n` as the `n`th NUL-ended entry of `values`.
+fn fill[&h, &t, &v](heap: &!h Heap, t: &t [byte], values: &v [byte]) -> [heap] buffer.Buffer {
+    var b = buffer.empty(heap, len(t) + len(values) + 64);
+    var k = 0;
+    while k < len(t) {
+        let c = int_of(t[k]);
+        if c == 96 {
+            b = buffer.push(heap, b, byte_of(34));
+            k = k + 1;
+        } else if c == 64 && k + 1 < len(t) {
+            b = buffer.append(heap, b, bytes.field(values, 0, int_of(t[k + 1]) - 48));
+            k = k + 2;
+        } else {
+            b = buffer.push(heap, b, t[k]);
+            k = k + 1;
+        }
+    }
+    return b;
+}
+
+// `s[:12] + "…"` of the string at `keys`, as a JSON string, appended.
+fn short_hash[&h, &s, &t, &k](heap: &!h Heap, out: buffer.Buffer, src: &s [byte], tape: &t [int], keys: &k [byte]) -> [heap] (buffer.Buffer, bool) {
+    let (v, ok) = race.text_at(heap, src, tape, keys);
+    var b = out;
+    var good = ok;
+    borrow v as &vb in {
+        let h = buffer.bytes(vb);
+        var cut = h;
+        if len(h) > 12 {
+            cut = h[0..12];
+        }
+        let s = buffer.append(heap, buffer.append(heap, buffer.empty(heap, 32), cut), "…");
+        borrow s as &sb in {
+            let (b2, code) = pyjson.put_text_as(heap, b, buffer.bytes(sb), false);
+            b = b2;
+            good = good && code == 0;
+        }
+        buffer.drop(heap, s);
+    }
+    buffer.drop(heap, v);
+    return (b, good);
+}
+
+// `"key":` then the value at `keys` (`style` 0, Python's `ensure_ascii=False`), appended after a comma unless first.
+fn member[&h, &s, &t, &n, &k](heap: &!h Heap, out: buffer.Buffer, src: &s [byte], tape: &t [int], name: &n [byte], keys: &k [byte], first: bool) -> [heap] (buffer.Buffer, bool) {
+    var b = out;
+    if first == false {
+        b = buffer.push(heap, b, byte_of(44));
+    }
+    b = buffer.push(heap, b, byte_of(34));
+    b = buffer.append(heap, b, name);
+    b = buffer.append(heap, b, "\":");
+    return race.value_at(heap, b, src, tape, keys, 0);
+}
+
+fn short_member[&h, &s, &t, &n, &k](heap: &!h Heap, out: buffer.Buffer, src: &s [byte], tape: &t [int], name: &n [byte], keys: &k [byte], first: bool) -> [heap] (buffer.Buffer, bool) {
+    var b = out;
+    if first == false {
+        b = buffer.push(heap, b, byte_of(44));
+    }
+    b = buffer.push(heap, b, byte_of(34));
+    b = buffer.append(heap, b, name);
+    b = buffer.append(heap, b, "\":");
+    return short_hash(heap, b, src, tape, keys);
+}
+
+// A line of the session (`line`, JSON), as a JSON string and a NUL, appended to `values`.
+fn as_value[&h](heap: &!h Heap, values: buffer.Buffer, line: buffer.Buffer) -> [heap] (buffer.Buffer, bool) {
+    var b = values;
+    var ok = false;
+    borrow line as &lb in {
+        let (b2, code) = pyjson.put_text_as(heap, b, buffer.bytes(lb), false);
+        b = b2;
+        ok = code == 0;
+    }
+    buffer.drop(heap, line);
+    return (buffer.push(heap, b, byte_of(0)), ok);
+}
+
+// `compact({"type": "hash", "path", "algo", "hex" shortened, "bytes"})` of the first line `hash` printed.
+fn hash_line[&h, &o](heap: &!h Heap, values: buffer.Buffer, first: &o [byte]) -> [heap] (buffer.Buffer, bool) {
+    let (tape, parsed) = devtool.tape_of(heap, first);
+    var line = buffer.append(heap, buffer.empty(heap, 256), "{\"type\":\"hash\"");
+    var ok = parsed;
+    borrow tape as &tt in {
+        if parsed {
+            let t = contents(tt);
+            let (b1, o1) = member(heap, line, first, t, "path", "path", false);
+            let (b2, o2) = member(heap, b1, first, t, "algo", "algo", false);
+            let (b3, o3) = short_member(heap, b2, first, t, "hex", "hex", false);
+            let (b4, o4) = member(heap, b3, first, t, "bytes", "bytes", false);
+            line = b4;
+            ok = o1 && o2 && o3 && o4;
+        }
+    }
+    unbox_slice(heap, tape);
+    let (b, vok) = as_value(heap, values, buffer.push(heap, line, byte_of(125)));
+    return (b, ok && vok);
+}
+
+// `compact({"path", "changed", "bytes", "after_sha256" shortened})` of a write's data.
+fn write_line[&h, &o](heap: &!h Heap, values: buffer.Buffer, doc: &o [byte]) -> [heap] (buffer.Buffer, bool) {
+    let (tape, parsed) = devtool.tape_of(heap, doc);
+    var line = buffer.push(heap, buffer.empty(heap, 256), byte_of(123));
+    var ok = parsed;
+    borrow tape as &tt in {
+        if parsed {
+            let t = contents(tt);
+            let (b1, o1) = member(heap, line, doc, t, "path", "data/path", true);
+            let (b2, o2) = member(heap, b1, doc, t, "changed", "data/changed", false);
+            let (b3, o3) = member(heap, b2, doc, t, "bytes", "data/bytes", false);
+            let (b4, o4) = short_member(heap, b3, doc, t, "after_sha256", "data/after_sha256", false);
+            line = b4;
+            ok = o1 && o2 && o3 && o4;
+        }
+    }
+    unbox_slice(heap, tape);
+    let (b, vok) = as_value(heap, values, buffer.push(heap, line, byte_of(125)));
+    return (b, ok && vok);
+}
+
+// The refusal's line of the session (appended to `values`), and the refusal as the page prints it whole, still
+// compact (`{"ok": false, "command": "write", "error": {...}}`).
+fn refusal_parts[&h, &o](heap: &!h Heap, values: buffer.Buffer, doc: &o [byte]) -> [heap] (buffer.Buffer, buffer.Buffer, bool) {
+    let (tape, parsed) = devtool.tape_of(heap, doc);
+    var line = buffer.push(heap, buffer.empty(heap, 512), byte_of(123));
+    var whole = buffer.append(heap, buffer.empty(heap, 1024), "{\"ok\":false,\"command\":\"write\",\"error\":{");
+    var ok = parsed;
+    borrow tape as &tt in {
+        if parsed {
+            let t = contents(tt);
+            let (l1, o1) = member(heap, line, doc, t, "rule", "error/rule", true);
+            let (l2, o2) = member(heap, l1, doc, t, "hint", "error/hint", false);
+            let (l3, o3) = member(heap, l2, doc, t, "repair", "error/repair/kind", false);
+            let (l4, o4) = short_member(heap, buffer.append(heap, l3, ",\"detail\":{"), doc, t, "expected_sha256", "error/detail/expected_sha256", true);
+            let (l5, o5) = short_member(heap, l4, doc, t, "actual_sha256", "error/detail/actual_sha256", false);
+            let (l6, o6) = member(heap, l5, doc, t, "size", "error/detail/size", false);
+            line = buffer.append(heap, l6, "}}");
+            let (w1, p1) = member(heap, whole, doc, t, "code", "error/code", true);
+            let (w2, p2) = member(heap, w1, doc, t, "rule", "error/rule", false);
+            let (w3, p3) = member(heap, w2, doc, t, "hint", "error/hint", false);
+            let (w4, p4) = member(heap, w3, doc, t, "repair", "error/repair", false);
+            let (w5, p5) = member(heap, buffer.append(heap, w4, ",\"detail\":{"), doc, t, "path", "error/detail/path", true);
+            let (w6, p6) = short_member(heap, w5, doc, t, "expected_sha256", "error/detail/expected_sha256", false);
+            let (w7, p7) = short_member(heap, w6, doc, t, "actual_sha256", "error/detail/actual_sha256", false);
+            let (w8, p8) = member(heap, w7, doc, t, "size", "error/detail/size", false);
+            whole = buffer.append(heap, w8, "}}}");
+            ok = o1 && o2 && o3 && o4 && o5 && o6 && p1 && p2 && p3 && p4 && p5 && p6 && p7 && p8;
+        }
+    }
+    unbox_slice(heap, tape);
+    let (b, vok) = as_value(heap, values, line);
+    return (b, whole, ok && vok);
+}
+
+// The `{"l": ["w", line]}` items of what `cat` showed, the last with `"s": state` (a template), appended.
+fn cat_items[&h, &f, &s](heap: &!h Heap, values: buffer.Buffer, last: &f [byte], state: &s [byte]) -> [heap] (buffer.Buffer, bool) {
+    let shown = text.rstrip_newlines(last);
+    let n = bytes.count_byte(shown, 10) + 1;
+    var b = values;
+    var ok = true;
+    var k = 1;
+    while k <= n {
+        if k > 1 {
+            b = buffer.push(heap, b, byte_of(44));
+        }
+        b = buffer.append(heap, b, "{\"l\":[\"w\",");
+        let (b2, code) = pyjson.put_text_as(heap, b, bytes.field(shown, 10, k), false);
+        b = b2;
+        ok = ok && code == 0;
+        b = buffer.push(heap, b, byte_of(93));
+        if k == n {
+            b = buffer.append(heap, b, ",\"s\":");
+            let filled = fill(heap, state, "");
+            borrow filled as &fb in {
+                b = buffer.append(heap, b, buffer.bytes(fb));
+            }
+            buffer.drop(heap, filled);
+        }
+        b = buffer.push(heap, b, byte_of(125));
+        k = k + 1;
+    }
+    return (buffer.push(heap, b, byte_of(0)), ok);
+}
+
+fn start_text() -> [] &static [byte] {
+    return "shopping list\n";
+}
+
+fn a_text() -> [] &static [byte] {
+    return "shopping list\n- milk (agent A)\n";
+}
+
+fn b_text() -> [] &static [byte] {
+    return "shopping list\n- bread (agent B)\n";
+}
+
+fn merged_text() -> [] &static [byte] {
+    return "shopping list\n- milk (agent A)\n- bread (agent B)\n";
+}
+
+fn notes_now[&h, &w](heap: &!h Heap, work: &w Dir) -> [heap, dir_read, file_read] buffer.Buffer {
+    let (data, errno) = devio.read_file(heap, work, "notes.txt");
+    return data;
+}
+
+fn is_notes[&h, &w, &x](heap: &!h Heap, work: &w Dir, want: &x [byte]) -> [heap, dir_read, file_read] bool {
+    let now = notes_now(heap, work);
+    var same = false;
+    borrow now as &nb in {
+        same = bytes.equal(buffer.bytes(nb), want);
+    }
+    buffer.drop(heap, now);
+    return same;
+}
+
+fn hash_args[&h, &x](heap: &!h Heap, hash: &x [byte]) -> [heap] buffer.Buffer {
+    var a = buffer.append(heap, buffer.empty(heap, 128), "--root\n.\n--if-sha256\n");
+    a = buffer.append(heap, a, hash);
+    return buffer.append(heap, a, "\n--stdin\nnotes.txt");
+}
+
+// The plain writes in `work` (what the shell does), and what they left: the `@5` entry.
+fn plain_writes[&h, &w](heap: &!h Heap, work: &w Dir, values: buffer.Buffer) -> [heap, dir_read, dir_write, file_read, file_write] (buffer.Buffer, bool) {
+    devio.write_file(heap, work, "notes.txt", start_text());
+    devio.write_file(heap, work, "notes.txt", a_text());
+    devio.write_file(heap, work, "notes.txt", b_text());
+    let last = notes_now(heap, work);
+    var b = values;
+    var ok = false;
+    borrow last as &lb in {
+        let (b2, cok) = cat_items(heap, b, buffer.bytes(lb), plain_lost());
+        b = b2;
+        ok = cok && bytes.equal(buffer.bytes(lb), b_text());
+    }
+    buffer.drop(heap, last);
+    return (b, ok);
+}
+
+// The guarded writes in `work`: entries `@1` to `@4` and `@6` appended (in that order), the refusal, and whether
+// the outcomes held: exit statuses (0, 5, 0), the rule, A's hash is the one B was told, and both lines kept.
+fn guarded_writes[&h, &x, &c, &w, &b](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, work: &w Dir, build: &b [byte], values: buffer.Buffer) -> [heap, exec(""), clock, poll, dir_read, dir_write, file_read, file_write] (buffer.Buffer, buffer.Buffer, bool) {
+    devio.write_file(heap, work, "notes.txt", start_text());
+    var v = values;
+    var ok = true;
+    let (sh, out_h) = race.tool(heap, exec, clock, work, build, "hash", "--root\n.\nnotes.txt", "");
+    var h1 = buffer.empty(heap, 1);
+    borrow out_h as &ob in {
+        let first = text.first_line(buffer.bytes(ob));
+        let (v1, o1) = hash_line(heap, v, first);
+        v = v1;
+        let (tape, parsed) = devtool.tape_of(heap, first);
+        borrow tape as &tt in {
+            if parsed {
+                buffer.drop(heap, h1);
+                let (h, found) = race.text_at(heap, first, contents(tt), "hex");
+                h1 = h;
+                ok = ok && found;
+            }
+        }
+        unbox_slice(heap, tape);
+        ok = ok && o1 && parsed;
+    }
+    buffer.drop(heap, out_h);
+    var args1 = buffer.empty(heap, 1);
+    borrow h1 as &hb in {
+        buffer.drop(heap, args1);
+        args1 = hash_args(heap, buffer.bytes(hb));
+    }
+    buffer.drop(heap, h1);
+    var after_a = buffer.empty(heap, 1);
+    var h2 = buffer.empty(heap, 1);
+    var whole = buffer.empty(heap, 1);
+    var rc_a = 0;
+    var rc_b = 0;
+    var rc_c = 0;
+    borrow args1 as &a1 in {
+        let (sa, wa) = race.tool(heap, exec, clock, work, build, "write", buffer.bytes(a1), a_text());
+        rc_a = sa;
+        borrow wa as &wab in {
+            let (v2, o2) = write_line(heap, v, buffer.bytes(wab));
+            v = v2;
+            buffer.drop(heap, after_a);
+            let (aa, fa) = text_in(heap, buffer.bytes(wab), "data/after_sha256");
+            after_a = aa;
+            ok = ok && o2 && fa;
+        }
+        buffer.drop(heap, wa);
+        let (sb, wb) = race.tool(heap, exec, clock, work, build, "write", buffer.bytes(a1), b_text());
+        rc_b = sb;
+        borrow wb as &wbb in {
+            let (v3, w, o3) = refusal_parts(heap, v, buffer.bytes(wbb));
+            v = v3;
+            buffer.drop(heap, whole);
+            whole = w;
+            let (rule, fr) = text_in(heap, buffer.bytes(wbb), "error/rule");
+            borrow rule as &rb in {
+                ok = ok && o3 && fr && bytes.equal(buffer.bytes(rb), "precondition.hash-mismatch");
+            }
+            buffer.drop(heap, rule);
+            buffer.drop(heap, h2);
+            let (hh, fh) = text_in(heap, buffer.bytes(wbb), "error/detail/actual_sha256");
+            h2 = hh;
+            ok = ok && fh;
+        }
+        buffer.drop(heap, wb);
+    }
+    buffer.drop(heap, args1);
+    var args2 = buffer.empty(heap, 1);
+    borrow h2 as &hb in {
+        borrow after_a as &ab in {
+            ok = ok && bytes.equal(buffer.bytes(hb), buffer.bytes(ab));
+        }
+        buffer.drop(heap, args2);
+        args2 = hash_args(heap, buffer.bytes(hb));
+    }
+    buffer.drop(heap, h2);
+    buffer.drop(heap, after_a);
+    borrow args2 as &a2 in {
+        let (sc, wc) = race.tool(heap, exec, clock, work, build, "write", buffer.bytes(a2), merged_text());
+        rc_c = sc;
+        borrow wc as &wcb in {
+            let (v4, o4) = write_line(heap, v, buffer.bytes(wcb));
+            v = v4;
+            ok = ok && o4;
+        }
+        buffer.drop(heap, wc);
+    }
+    buffer.drop(heap, args2);
+    let last = notes_now(heap, work);
+    borrow last as &lb in {
+        let (v6, o6) = cat_items(heap, v, buffer.bytes(lb), guarded_both());
+        v = v6;
+        ok = ok && o6 && bytes.equal(buffer.bytes(lb), merged_text());
+    }
+    buffer.drop(heap, last);
+    ok = ok && rc_a == 0 && rc_b == 5 && rc_c == 0;
+    return (v, whole, ok);
+}
+
+// The decoded string at `keys` of a document.
+fn text_in[&h, &o, &k](heap: &!h Heap, doc: &o [byte], keys: &k [byte]) -> [heap] (buffer.Buffer, bool) {
+    let (tape, parsed) = devtool.tape_of(heap, doc);
+    var found = buffer.empty(heap, 1);
+    var good = false;
+    borrow tape as &tt in {
+        if parsed {
+            buffer.drop(heap, found);
+            let (t, f) = race.text_at(heap, doc, contents(tt), keys);
+            found = t;
+            good = f;
+        }
+    }
+    unbox_slice(heap, tape);
+    return (found, good);
+}
+
+// A compact document written as Python's `json.dumps` writes it at `level` (-1 one line) in `style`.
+fn redump[&h](heap: &!h Heap, doc: buffer.Buffer, level: int, style: int) -> [heap] (buffer.Buffer, bool) {
+    var out = buffer.empty(heap, 1);
+    var ok = false;
+    borrow doc as &db in {
+        let src = buffer.bytes(db);
+        let (tape, parsed) = devtool.tape_of(heap, src);
+        borrow tape as &tt in {
+            if parsed {
+                buffer.drop(heap, out);
+                let (b, code) = pyjson.put_value(heap, buffer.empty(heap, len(src) * 2), src, contents(tt), 0, level, style);
+                out = b;
+                ok = code == 0;
+            }
+        }
+        unbox_slice(heap, tape);
+    }
+    buffer.drop(heap, doc);
+    return (out, ok);
+}
+
+pub fn scratch() -> [] &static [byte] {
+    return ".site.tmp";
+}
+
+// Run the race with the built tools in build/.site.tmp; answer what the page replays (`json.dumps(flow)`, `</`
+// written `<\/`) and the refusal (`indent=2, ensure_ascii=False`). False when an outcome did not hold.
+pub fn real_flow[&h, &x, &c, &d, &b](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, root: &d Dir, build: &b [byte]) -> [heap, exec(""), clock, poll, dir_read, dir_write, file_read, file_write] (buffer.Buffer, buffer.Buffer, bool) {
+    race.remove_scratch(heap, root, scratch());
+    var plain = buffer.empty(heap, 1024);
+    var values = buffer.empty(heap, 4096);
+    var whole = buffer.empty(heap, 1);
+    var ok = true;
+    match race.made(root, "build/.site.tmp/plain") {
+        DirOpened::Ok(dd) => {
+            var held = dd;
+            borrow held as &w in {
+                let (p, pok) = plain_writes(heap, w, plain);
+                plain = p;
+                ok = ok && pok;
+            }
+            dir_close(held);
+        }
+        DirOpened::Failed(errno) => {
+            ok = false;
+        }
+    }
+    match race.made(root, "build/.site.tmp/guarded") {
+        DirOpened::Ok(dd) => {
+            var held = dd;
+            borrow held as &w in {
+                // @1 .. @4, then @5 (the plain writes' items), then @6.
+                let (v, wh, gok) = guarded_writes(heap, exec, clock, w, build, values);
+                borrow v as &vb in {
+                    values = buffer.empty(heap, 4096);
+                    var n = 1;
+                    while n <= 4 {
+                        values = buffer.append(heap, values, bytes.field(buffer.bytes(vb), 0, n));
+                        values = buffer.push(heap, values, byte_of(0));
+                        n = n + 1;
+                    }
+                    borrow plain as &pb in {
+                        values = buffer.append(heap, values, buffer.bytes(pb));
+                    }
+                    values = buffer.append(heap, values, bytes.field(buffer.bytes(vb), 0, 5));
+                    values = buffer.push(heap, values, byte_of(0));
+                }
+                buffer.drop(heap, v);
+                buffer.drop(heap, whole);
+                whole = wh;
+                ok = ok && gok;
+            }
+            dir_close(held);
+        }
+        DirOpened::Failed(errno) => {
+            ok = false;
+        }
+    }
+    buffer.drop(heap, plain);
+    race.remove_scratch(heap, root, scratch());
+    let template = flow_template(heap);
+    var filled = buffer.empty(heap, 1);
+    borrow template as &tb in {
+        borrow values as &vb in {
+            buffer.drop(heap, filled);
+            filled = fill(heap, buffer.bytes(tb), buffer.bytes(vb));
+        }
+    }
+    buffer.drop(heap, template);
+    buffer.drop(heap, values);
+    let (flow, fok) = redump(heap, filled, 0 - 1, pyjson.ascii() + pyjson.spaced());
+    var script = buffer.empty(heap, 1);
+    borrow flow as &fb in {
+        buffer.drop(heap, script);
+        script = devtool.replace(heap, buffer.bytes(fb), "</", "<\\/", 0 - 1);
+    }
+    buffer.drop(heap, flow);
+    let (refusal, rok) = redump(heap, whole, 0, 0);
+    return (script, refusal, ok && fok && rok);
+}
+
+// The landing page: docs/landing/landing.html with its slots filled (`landing_page`). The page, and the needle
+// README no longer says ("" when none).
+pub fn landing_page[&h, &t, &r, &s, &k, &f, &e](heap: &!h Heap, tpl: &t [byte], readme: &r [byte], src: &s [byte], tape: &k [int], flow: &f [byte], refusal: &e [byte]) -> [heap] (buffer.Buffer, &static [byte]) {
+    let n = json.count(tape, 0);
+    let n_net = networked(src, tape);
+    var cards = buffer.empty(heap, 8192);
+    var rules = 0;
+    var k = 0;
+    while k < devtool.entries(shown()) {
+        let name = devtool.entry(shown(), k);
+        let d = tool_node(src, tape, name);
+        let (vs, line) = blurb(name);
+        let kind = kind_of(heap, src, tape, d);
+        var label = "runs programs";
+        var cls = "x";
+        borrow kind as &kb in {
+            if bytes.equal(buffer.bytes(kb), "cheap") {
+                label = "read-only";
+                cls = "r";
+            } else if bytes.equal(buffer.bytes(kb), "bounded") {
+                label = "changes files";
+                cls = "w";
+            }
+        }
+        buffer.drop(heap, kind);
+        let opt = bytes.equal(name, "run");
+        let n_rules = json.count(tape, json.get(src, tape, d, "rules"));
+        rules = rules + n_rules;
+        cards = buffer.append(heap, cards, "<a class=\"tool");
+        if opt {
+            cards = buffer.append(heap, cards, " opt");
+        }
+        cards = buffer.append(heap, cards, "\" href=\"");
+        cards = buffer.append(heap, cards, name);
+        cards = buffer.append(heap, cards, ".html\"><b>");
+        cards = buffer.append(heap, cards, name);
+        cards = buffer.append(heap, cards, "</b><span class=\"vs\">instead of ");
+        cards = text.escape(heap, cards, vs, true);
+        cards = buffer.append(heap, cards, "</span><p>");
+        cards = text.escape(heap, cards, line, true);
+        cards = buffer.append(heap, cards, "</p><span class=\"tags\"><span class=\"tag ");
+        cards = buffer.append(heap, cards, cls);
+        cards = buffer.append(heap, cards, "\">");
+        cards = buffer.append(heap, cards, label);
+        cards = buffer.append(heap, cards, "</span>");
+        if opt {
+            cards = buffer.append(heap, cards, "<span class=\"tag\">opt-in</span>");
+        }
+        cards = buffer.append(heap, cards, "<span class=\"tag\">");
+        cards = buffer.push_nat(heap, cards, n_rules);
+        cards = buffer.append(heap, cards, " rules</span></span></a>");
+        k = k + 1;
+    }
+    let schemas = distinct_schemas(heap, src, tape);
+    var stats = buffer.empty(heap, 1024);
+    var x = 0;
+    while x < 4 {
+        stats = buffer.append(heap, stats, "<div class=\"num\"><b>");
+        if x == 0 {
+            stats = buffer.push_nat(heap, stats, n);
+            stats = buffer.append(heap, stats, "</b><span>tools: ");
+            stats = buffer.push_nat(heap, stats, n - 1);
+            stats = buffer.append(heap, stats, " by default, and run, which is opt-in");
+        } else if x == 1 {
+            stats = buffer.push_nat(heap, stats, rules);
+            stats = buffer.append(heap, stats, "</b><span>named refusals, each with an exit status and a repair kind");
+        } else if x == 2 {
+            stats = buffer.push_nat(heap, stats, n_net);
+            stats = buffer.append(heap, stats, "</b><span>tools that can reach the network, by the authority the compiler derived");
+        } else {
+            stats = buffer.push_nat(heap, stats, schemas);
+            stats = buffer.append(heap, stats, "</b><span>published JSON schemas the outputs are checked against");
+        }
+        stats = buffer.append(heap, stats, "</span></div>");
+        x = x + 1;
+    }
+    var pills = buffer.append(heap, buffer.empty(heap, 256), "<span>");
+    pills = buffer.push_nat(heap, pills, n);
+    pills = buffer.append(heap, pills, " tools</span><span>JSON out</span><span>refusals with a rule</span>");
+    if n_net == 0 {
+        pills = buffer.append(heap, pills, "<span>no network</span>");
+    }
+    pills = buffer.append(heap, pills, "<span>EUPL-1.2</span>");
+    let table = matrix(heap, buffer.empty(heap, 8192), src, tape);
+    let note = matrix_note(heap, buffer.empty(heap, 512), n_net);
+    let (speeds, missing) = bars(heap, buffer.empty(heap, 4096), readme);
+    let refusal_html = text.escape(heap, buffer.empty(heap, len(refusal) + 256), refusal, true);
+    let prompt_html = prompt_escaped(heap);
+    var count = buffer.push_nat(heap, buffer.empty(heap, 8), n);
+    var body = buffer.append(heap, buffer.empty(heap, len(tpl)), tpl);
+    body = slot(heap, body, "{{PILLS}}", pills);
+    body = slot(heap, body, "{{N_TOOLS}}", count);
+    body = slot(heap, body, "{{TOOLS}}", cards);
+    body = slot(heap, body, "{{MATRIX}}", table);
+    body = slot(heap, body, "{{MATRIX_NOTE}}", note);
+    body = slot(heap, body, "{{STATS}}", stats);
+    body = slot(heap, body, "{{BARS}}", speeds);
+    body = slot(heap, body, "{{REFUSAL}}", refusal_html);
+    body = slot(heap, body, "{{PROMPT}}", prompt_html);
+    let flow_copy = buffer.append(heap, buffer.empty(heap, len(flow)), flow);
+    body = slot(heap, body, "{{FLOW}}", flow_copy);
+    return (body, missing);
+}
+
+fn prompt_escaped[&h](heap: &!h Heap) -> [heap] buffer.Buffer {
+    let p = prompt(heap, buffer.empty(heap, 2048));
+    var out = buffer.empty(heap, 1);
+    borrow p as &pb in {
+        buffer.drop(heap, out);
+        out = text.escape(heap, buffer.empty(heap, 2560), buffer.bytes(pb), true);
+    }
+    buffer.drop(heap, p);
+    return out;
+}
+
+// `body.replace(name, value)`, `value` consumed.
+fn slot[&h, &n](heap: &!h Heap, body: buffer.Buffer, name: &n [byte], value: buffer.Buffer) -> [heap] buffer.Buffer {
+    var out = buffer.empty(heap, 1);
+    borrow body as &bb in {
+        borrow value as &vb in {
+            buffer.drop(heap, out);
+            out = devtool.replace(heap, buffer.bytes(bb), name, buffer.bytes(vb), 0 - 1);
+        }
+    }
+    buffer.drop(heap, body);
+    buffer.drop(heap, value);
+    return out;
+}
+
+// How many distinct schema names the tools publish (`len({s for d in tools for s in d["schemas"]})`).
+fn distinct_schemas[&h, &s, &t](heap: &!h Heap, src: &s [byte], tape: &t [int]) -> [heap] int {
+    var seen = buffer.push(heap, buffer.empty(heap, 512), byte_of(0));
+    var n = 0;
+    var j = 1;
+    var k = 0;
+    while k < json.count(tape, 0) {
+        let obj = json.get(src, tape, j, "schemas");
+        var m = obj + 1;
+        var x = 0;
+        while obj >= 0 && x < json.count(tape, obj) {
+            let name = json.string_view(src, tape, m);
+            var key = buffer.push(heap, buffer.append(heap, buffer.push(heap, buffer.empty(heap, 64), byte_of(0)), name), byte_of(0));
+            borrow key as &kb in {
+                var known = false;
+                borrow seen as &sb in {
+                    known = race.holds(buffer.bytes(sb), buffer.bytes(kb));
+                }
+                if known == false {
+                    seen = buffer.append(heap, seen, name);
+                    seen = buffer.push(heap, seen, byte_of(0));
+                    n = n + 1;
+                }
+            }
+            buffer.drop(heap, key);
+            m = json.skip(tape, m + 1);
+            x = x + 1;
+        }
+        j = json.skip(tape, j);
+        k = k + 1;
+    }
+    buffer.drop(heap, seen);
+    return n;
+}

@@ -134,6 +134,11 @@ pub struct Ran {
 // `root`, an empty environment and nothing on its standard input. Answers what it wrote to standard output, to
 // standard error, and how it ended.
 pub fn run[&h, &x, &c, &d, &p, &a](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, root: &d Dir, program: &p [byte], argv: &a [byte]) -> [heap, exec(""), clock, poll] (buffer.Buffer, buffer.Buffer, Ran) {
+    return run_with(heap, exec, clock, root, program, argv, "");
+}
+
+// `run` with `input` on the program's standard input.
+pub fn run_with[&h, &x, &c, &d, &p, &a, &n](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, root: &d Dir, program: &p [byte], argv: &a [byte], input: &n [byte]) -> [heap, exec(""), clock, poll] (buffer.Buffer, buffer.Buffer, Ran) {
     match process.channels_with_errors() {
         process.ChannelsWithErrors::Failed(errno) => {
             return (buffer.empty(heap, 1), buffer.empty(heap, 1), Ran { code: 0 - 1 });
@@ -147,7 +152,7 @@ pub fn run[&h, &x, &c, &d, &p, &a](heap: &!h Heap, exec: &x Exec(""), clock: &c 
                     return (buffer.empty(heap, 1), buffer.empty(heap, 1), Ran { code: 0 - 1 });
                 }
                 Spawned::Ok(child) => {
-                    let (out, err, ran) = process.capture_both(heap, clock, child, to_child, from_child, from_errors, "", most_bytes(), most_bytes(), deadline());
+                    let (out, err, ran) = process.capture_both(heap, clock, child, to_child, from_child, from_errors, input, most_bytes(), most_bytes(), deadline());
                     var code = 0 - 2;
                     match ran {
                         process.Ran::Code(n) => {

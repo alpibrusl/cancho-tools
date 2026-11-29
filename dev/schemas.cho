@@ -1,0 +1,504 @@
+edition 12;
+module dev.schemas;
+
+import std.buffer;
+import std.bytes;
+import std.dirs;
+import std.io;
+import std.json;
+import dev.devio;
+import dev.devtool;
+import dev.pyjson;
+
+// `dev/schemas` -- schemas/<tool>.v1.json, one JSON Schema (Draft 2020-12) per tool. It replaces
+// `scripts/schemas.py` and writes the same files, byte for byte.
+//
+// The schemas are generated so that the parts every tool shares -- the envelope, the error object, the repair
+// kinds, `text_or_bytes` -- are written once, here, and each tool's file is self-contained (it is embedded in the
+// tool's binary by dev/manifest.cho and printed by `introspect`). Every object is `additionalProperties: false`
+// except an error's `detail`, which is rule-specific data (cancho docs/agent-toolbox.md D3, D5).
+//
+//     build/dev/schemas            # write
+//     build/dev/schemas --check    # exit 1 if a committed file differs
+//
+// Each schema is written below as a template: JSON with `'` for `"`, and four shorthands, which `expand` turns
+// into JSON before the whole is parsed and written as Python's `json.dumps(v, indent=2)` wrote it (`dev.pyjson`):
+//
+//     %T            {"$ref": "#/$defs/text_or_bytes"}
+//     %N            {"type": "integer", "minimum": 0}
+//     %H            {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+//     %O{...}       an object schema whose properties are `...`, all required, no others (`obj` in the Python)
+//     %Q[...]{...}  the same, with the required list `[...]`
+//
+// Run in the repository's root. Exit: 0 written (or current); 1 a committed file differs (a line on standard
+// output names them, as the Python's did), or a file cannot be written; 2 bad usage.
+
+fn tools() -> [] &static [byte] {
+    return "seek\narchive\nhash\nlist\nwrite\nmove\nreplace\npeek\njsonq\nrun\ntally";
+}
+
+fn dialect() -> [] &static [byte] {
+    return "https://json-schema.org/draft/2020-12/schema";
+}
+
+// The position of the bracket that closes the one at `at` (`{` or `[`), skipping quoted text, or -1.
+fn closing[&t](t: &t [byte], at: int) -> [] int {
+    let open = int_of(t[at]);
+    var close = 93;
+    if open == 123 {
+        close = 125;
+    }
+    var depth = 0;
+    var quoted = false;
+    var k = at;
+    while k < len(t) {
+        let c = int_of(t[k]);
+        if quoted {
+            if c == 92 {
+                k = k + 1;
+            } else if c == 39 {
+                quoted = false;
+            }
+        } else if c == 39 {
+            quoted = true;
+        } else if c == open {
+            depth = depth + 1;
+        } else if c == close {
+            depth = depth - 1;
+            if depth == 0 {
+                return k;
+            }
+        }
+        k = k + 1;
+    }
+    return 0 - 1;
+}
+
+// The keys of the object `{inner}` (JSON), as a JSON array, appended.
+fn keys_of[&h, &x](heap: &!h Heap, out: buffer.Buffer, inner: &x [byte]) -> [heap] buffer.Buffer {
+    var whole = buffer.append(heap, buffer.empty(heap, len(inner) + 2), "{");
+    whole = buffer.append(heap, whole, inner);
+    whole = buffer.append(heap, whole, "}");
+    var b = buffer.push(heap, out, byte_of(91));
+    borrow whole as &wb in {
+        let src = buffer.bytes(wb);
+        let (tape, ok) = devtool.tape_of(heap, src);
+        borrow tape as &tt in {
+            let t = contents(tt);
+            if ok {
+                var j = 1;
+                var k = 0;
+                while k < json.count(t, 0) {
+                    if k > 0 {
+                        b = buffer.push(heap, b, byte_of(44));
+                    }
+                    b = buffer.push(heap, b, byte_of(34));
+                    b = buffer.append(heap, b, json.string_view(src, t, j));
+                    b = buffer.push(heap, b, byte_of(34));
+                    j = json.skip(t, j + 1);
+                    k = k + 1;
+                }
+            }
+        }
+        unbox_slice(heap, tape);
+    }
+    buffer.drop(heap, whole);
+    return buffer.push(heap, b, byte_of(93));
+}
+
+// `obj(props, required)`: `inner` is the template of the properties, `required` the template of the list or empty
+// for all of them.
+fn obj[&h, &x, &r](heap: &!h Heap, out: buffer.Buffer, inner: &x [byte], required: &r [byte]) -> [heap] buffer.Buffer {
+    let props = expand(heap, buffer.empty(heap, len(inner) + 64), inner);
+    var b = buffer.append(heap, out, "{\"type\":\"object\",\"properties\":{");
+    borrow props as &pb in {
+        b = buffer.append(heap, b, buffer.bytes(pb));
+        b = buffer.append(heap, b, "},\"required\":");
+        if len(required) == 0 {
+            b = keys_of(heap, b, buffer.bytes(pb));
+        } else {
+            b = expand(heap, b, required);
+        }
+    }
+    buffer.drop(heap, props);
+    return buffer.append(heap, b, ",\"additionalProperties\":false}");
+}
+
+// A template as JSON, appended (the shorthands are in the comment at the top).
+fn expand[&h, &t](heap: &!h Heap, out: buffer.Buffer, t: &t [byte]) -> [heap] buffer.Buffer {
+    var b = out;
+    var k = 0;
+    while k < len(t) {
+        let c = int_of(t[k]);
+        var d = 0;
+        if k + 1 < len(t) {
+            d = int_of(t[k + 1]);
+        }
+        if c == 39 {
+            b = buffer.push(heap, b, byte_of(34));
+            k = k + 1;
+        } else if c == 37 && d == 84 {
+            b = buffer.append(heap, b, "{\"$ref\":\"#/$defs/text_or_bytes\"}");
+            k = k + 2;
+        } else if c == 37 && d == 78 {
+            b = buffer.append(heap, b, "{\"type\":\"integer\",\"minimum\":0}");
+            k = k + 2;
+        } else if c == 37 && d == 72 {
+            b = buffer.append(heap, b, "{\"type\":\"string\",\"pattern\":\"^[0-9a-f]{64}$\"}");
+            k = k + 2;
+        } else if c == 37 && d == 79 {
+            let m = closing(t, k + 2);
+            b = obj(heap, b, t[k + 3..m], "");
+            k = m + 1;
+        } else if c == 37 && d == 81 {
+            let r = closing(t, k + 2);
+            let m = closing(t, r + 1);
+            b = obj(heap, b, t[r + 2..m], t[k + 2..r + 1]);
+            k = m + 1;
+        } else {
+            b = buffer.push(heap, b, byte_of(c));
+            k = k + 1;
+        }
+    }
+    return b;
+}
+
+// What every tool's schema defines: `text_or_bytes`, `repair`, `error` and `meta`, members of `$defs`.
+fn common_defs() -> [] &static [byte] {
+    return "'text_or_bytes':{'description':'UTF-8 text as a string; other bytes as base64 (RFC 4648 section 4, padded).','oneOf':[{'type':'string'},%O{'b64':{'type':'string','pattern':'^[A-Za-z0-9+/]*={0,2}$'}}]},'repair':{'oneOf':[{'type':'null'},%O{'kind':{'const':'retry'},'argv':{'type':'array','items':{'type':'string'},'minItems':1}},%O{'kind':{'const':'none'},'reason':{'type':'string'}},%O{'kind':{'const':'choose'},'options':{'type':'array','items':%O{'argv':{'type':'array','items':{'type':'string'}}}}}]},'error':%O{'code':{'enum':['GENERAL_ERROR','INVALID_ARGS','NOT_FOUND','PERMISSION_DENIED','CONFLICT','PRECONDITION_FAILED']},'rule':{'type':'string','pattern':'^[a-z]+\\\\.[a-z0-9-]+$'},'message':{'type':'string'},'hint':{'type':['string','null']},'repair':{'$ref':'#/$defs/repair'},'detail':{'type':'object'}},'meta':%O{'version':{'type':'string'}}";
+}
+
+// `"$schema"`, `"$id"` and `"title"` of `tool`'s schema, appended.
+fn heading[&h, &n](heap: &!h Heap, out: buffer.Buffer, tool: &n [byte]) -> [heap] buffer.Buffer {
+    var b = buffer.append(heap, out, "{\"$schema\":\"");
+    b = buffer.append(heap, b, dialect());
+    b = buffer.append(heap, b, "\",\"$id\":\"https://github.com/alpibrusl/cancho-tools/schemas/");
+    b = buffer.append(heap, b, tool);
+    b = buffer.append(heap, b, ".v1.json\",\"title\":\"");
+    b = buffer.append(heap, b, tool);
+    return buffer.append(heap, b, ".v1\",");
+}
+
+// `"command"` and `"schema"`, the consts naming `tool`, appended (each after a comma).
+fn names[&h, &n](heap: &!h Heap, out: buffer.Buffer, tool: &n [byte]) -> [heap] buffer.Buffer {
+    var b = buffer.append(heap, out, ",\"command\":{\"const\":\"");
+    b = buffer.append(heap, b, tool);
+    b = buffer.append(heap, b, "\"},\"schema\":{\"const\":\"");
+    b = buffer.append(heap, b, tool);
+    return buffer.append(heap, b, ".v1\"}");
+}
+
+// An envelope: `data` and/or `error`, never `meta.duration_ms`. `extra` is the template of the members after
+// `data` (empty for none).
+fn document[&h, &n, &d, &e](heap: &!h Heap, out: buffer.Buffer, tool: &n [byte], data: &d [byte], extra: &e [byte]) -> [heap] buffer.Buffer {
+    var b = heading(heap, out, tool);
+    b = buffer.append(heap, b, "\"description\":\"One JSON object on one line. ok is false exactly when errors is present; error is its first element.\",\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}");
+    b = names(heap, b, tool);
+    b = buffer.append(heap, b, ",\"data\":{\"$ref\":\"#/$defs/data\"}");
+    if len(extra) > 0 {
+        b = buffer.push(heap, b, byte_of(44));
+        b = expand(heap, b, extra);
+    }
+    b = buffer.append(heap, b, ",\"error\":{\"$ref\":\"#/$defs/error\"},\"errors\":{\"type\":\"array\",\"items\":{\"$ref\":\"#/$defs/error\"},\"minItems\":1},\"meta\":{\"$ref\":\"#/$defs/meta\"}},\"required\":[\"ok\",\"command\",\"schema\",\"meta\"],\"additionalProperties\":false,");
+    b = buffer.append(heap, b, "\"allOf\":[{\"if\":{\"properties\":{\"ok\":{\"const\":true}}},\"then\":{\"not\":{\"anyOf\":[{\"required\":[\"error\"]},{\"required\":[\"errors\"]}]}},\"else\":{\"required\":[\"error\",\"errors\"]}}],\"$defs\":{");
+    b = expand(heap, b, common_defs());
+    b = buffer.append(heap, b, ",\"data\":");
+    b = expand(heap, b, data);
+    return buffer.append(heap, b, "}}");
+}
+
+// NDJSON: each line one of `records` (the template of an object of named record schemas), an error record, or the
+// end record, whose members after `complete` are `counts` (a template), all required but `optional` (empty for
+// none).
+fn stream[&h, &n, &r, &c, &o](heap: &!h Heap, out: buffer.Buffer, tool: &n [byte], records: &r [byte], counts: &c [byte], optional: &o [byte]) -> [heap] buffer.Buffer {
+    var b = heading(heap, out, tool);
+    b = buffer.append(heap, b, "\"description\":\"One line of an NDJSON stream. The last line of a stream that finished is the end record; a stream without one was cut short.\",\"oneOf\":[");
+    let recs = expand(heap, buffer.empty(heap, 4096), records);
+    borrow recs as &rb in {
+        let src = buffer.bytes(rb);
+        let keys = keys_of(heap, buffer.empty(heap, 256), src);
+        borrow keys as &kb in {
+            // ["a","b"] -> {"$ref":"#/$defs/a"},{"$ref":"#/$defs/b"}
+            let ks = buffer.bytes(kb);
+            var k = 1;
+            while k < len(ks) - 1 {
+                let c = int_of(ks[k]);
+                if c == 34 {
+                    let e = devtool.find_from(ks, "\"", k + 1);
+                    b = buffer.append(heap, b, "{\"$ref\":\"#/$defs/");
+                    b = buffer.append(heap, b, ks[k + 1..e]);
+                    b = buffer.append(heap, b, "\"},");
+                    k = e + 1;
+                } else {
+                    k = k + 1;
+                }
+            }
+        }
+        buffer.drop(heap, keys);
+        b = buffer.append(heap, b, "{\"$ref\":\"#/$defs/error_record\"},{\"$ref\":\"#/$defs/end\"}],\"$defs\":{");
+        b = expand(heap, b, common_defs());
+        var end = buffer.append(heap, buffer.empty(heap, 1024), "'type':{'const':'end'},'ok':{'type':'boolean'},'command':{'const':'");
+        end = buffer.append(heap, end, tool);
+        end = buffer.append(heap, end, "'},'schema':{'const':'");
+        end = buffer.append(heap, end, tool);
+        end = buffer.append(heap, end, ".v1'},'complete':{'type':'boolean'},");
+        end = buffer.append(heap, end, counts);
+        b = buffer.append(heap, b, ",\"end\":");
+        borrow end as &eb in {
+            if len(optional) == 0 {
+                b = obj(heap, b, buffer.bytes(eb), "");
+            } else {
+                let all = expand(heap, buffer.empty(heap, 1024), buffer.bytes(eb));
+                var req = buffer.empty(heap, 256);
+                borrow all as &ab in {
+                    let listed = keys_of(heap, buffer.empty(heap, 256), buffer.bytes(ab));
+                    borrow listed as &lb in {
+                        let gone = buffer.append(heap, buffer.append(heap, buffer.append(heap, buffer.empty(heap, 64), ",\""), optional), "\"");
+                        borrow gone as &gb in {
+                            buffer.drop(heap, req);
+                            req = devtool.replace(heap, buffer.bytes(lb), buffer.bytes(gb), "", 0 - 1);
+                        }
+                        buffer.drop(heap, gone);
+                    }
+                    buffer.drop(heap, listed);
+                }
+                buffer.drop(heap, all);
+                borrow req as &qb in {
+                    b = obj(heap, b, buffer.bytes(eb), buffer.bytes(qb));
+                }
+                buffer.drop(heap, req);
+            }
+        }
+        buffer.drop(heap, end);
+        b = buffer.append(heap, b, ",\"error_record\":");
+        b = obj(heap, b, "'type':{'const':'error'},'error':{'$ref':'#/$defs/error'}", "");
+        b = buffer.push(heap, b, byte_of(44));
+        b = buffer.append(heap, b, src);
+    }
+    buffer.drop(heap, recs);
+    return buffer.append(heap, b, "}}");
+}
+
+// `toolbox.diff`: at most one hunk, the lines between the common leading and trailing lines. `write` answers null
+// when the old file was past --max-bytes.
+fn diff() -> [] &static [byte] {
+    return "{'type':'array','items':%O{'old_start':{'type':'integer','minimum':1},'new_start':{'type':'integer','minimum':1},'removed_count':%N,'added_count':%N,'removed':{'type':'array','items':%T},'added':{'type':'array','items':%T}},'maxItems':1}";
+}
+
+// The template of `diff` and `diff_truncated` (`DIFFS`), or with a null diff (`WRITE_DIFFS`), appended.
+fn diffs[&h](heap: &!h Heap, out: buffer.Buffer, nullable: bool) -> [heap] buffer.Buffer {
+    var b = buffer.append(heap, out, "'diff':");
+    if nullable {
+        b = buffer.append(heap, b, "{'oneOf':[{'type':'null'},");
+        b = buffer.append(heap, b, diff());
+        b = buffer.append(heap, b, "]}");
+    } else {
+        b = buffer.append(heap, b, diff());
+    }
+    return buffer.append(heap, b, ",'diff_truncated':{'type':'boolean'}");
+}
+
+fn cursor() -> [] &static [byte] {
+    return "'next':{'oneOf':[{'type':'null'},%O{'skip':%N}]}";
+}
+
+// A document whose data and extra templates are `a` + diffs + `b` and `c` + diffs + `d`.
+fn with_diffs[&h, &n, &a, &b, &c, &d](heap: &!h Heap, out: buffer.Buffer, tool: &n [byte], nullable: bool, a: &a [byte], b: &b [byte], c: &c [byte], d: &d [byte]) -> [heap] buffer.Buffer {
+    let data = buffer.append(heap, diffs(heap, buffer.append(heap, buffer.empty(heap, 1024), a), nullable), b);
+    let extra = buffer.append(heap, diffs(heap, buffer.append(heap, buffer.empty(heap, 1024), c), nullable), d);
+    var o = out;
+    borrow data as &db in {
+        borrow extra as &eb in {
+            o = document(heap, o, tool, buffer.bytes(db), buffer.bytes(eb));
+        }
+    }
+    buffer.drop(heap, data);
+    buffer.drop(heap, extra);
+    return o;
+}
+
+// The schema of `tool`, as JSON (not yet in Python's layout).
+fn schema[&h, &n](heap: &!h Heap, tool: &n [byte]) -> [heap] buffer.Buffer {
+    let b = buffer.empty(heap, 16384);
+    if bytes.equal(tool, "seek") {
+        var counts = buffer.append(heap, buffer.empty(heap, 256), "'files':%N,'matches':%N,'errors':%N,'truncated':{'type':'boolean'},");
+        counts = buffer.append(heap, counts, cursor());
+        var o = b;
+        borrow counts as &cb in {
+            o = stream(heap, o, tool, "'match':%O{'type':{'const':'match'},'path':%T,'line':%N,'offset':%N,'text':%T},'file':%O{'type':{'const':'file'},'path':%T,'matches':%N,'bytes':%N,'binary':{'type':'boolean'},'complete':{'type':'boolean'}}", buffer.bytes(cb), "");
+        }
+        buffer.drop(heap, counts);
+        return o;
+    }
+    if bytes.equal(tool, "archive") {
+        return stream(heap, b, tool, "'entry':%Q['type','path','kind','size','unsafe']{'type':{'const':'entry'},'path':%T,'kind':{'enum':['file','directory','hardlink','symlink','device','fifo','sparse','other']},'size':%N,'mode':%N,'unsafe':{'type':'boolean'}},'file':%O{'type':{'const':'file'},'path':%T,'bytes':%N,'sha256':%H},'dir':%O{'type':{'const':'dir'},'path':%T}", "'op':{'enum':['list','extract','create']},'format':{'enum':['tar','tgz','gz','zip','tbz','bz2','txz','xz','tzst','zst','none']},'entries':%N,'bytes':%N,'errors':%N,'dry_run':{'type':'boolean'},'archive_sha256':%H", "archive_sha256");
+    }
+    if bytes.equal(tool, "hash") {
+        return stream(heap, b, tool, "'hash':%O{'type':{'const':'hash'},'path':%T,'algo':{'enum':['sha256','sha512']},'hex':{'type':'string','pattern':'^([0-9a-f]{64}|[0-9a-f]{128})$'},'bytes':%N}", "'files':%N,'errors':%N", "");
+    }
+    if bytes.equal(tool, "list") {
+        var counts = buffer.append(heap, buffer.empty(heap, 256), "'entries':%N,'errors':%N,'truncated':{'type':'boolean'},");
+        counts = buffer.append(heap, counts, cursor());
+        var o = b;
+        borrow counts as &cb in {
+            o = stream(heap, o, tool, "'entry':%Q['type','path','kind','depth']{'type':{'const':'entry'},'path':%T,'kind':{'enum':['file','directory','link','other','unknown']},'depth':{'type':'integer','minimum':1},'size':%N,'mtime':{'type':'integer'}}", buffer.bytes(cb), "");
+        }
+        buffer.drop(heap, counts);
+        return o;
+    }
+    if bytes.equal(tool, "write") {
+        return with_diffs(heap, b, tool, true, "%O{'path':%T,'changed':{'type':'boolean'},'created':{'type':'boolean'},'bytes':%N,'before_sha256':{'oneOf':[{'type':'null'},%H]},'after_sha256':%H,", "}", "'dry_run':{'const':true},'planned_actions':{'type':'array','items':%O{'op':{'enum':['create','replace']},'path':%T,'before_sha256':{'oneOf':[{'type':'null'},%H]},'after_sha256':%H,'bytes':%N,", "}}");
+    }
+    if bytes.equal(tool, "move") {
+        return document(heap, b, tool, "%O{'path':%T,'to':%T,'changed':{'type':'boolean'},'kind':{'enum':['file','directory','link','other']},'sha256':{'oneOf':[{'type':'null'},%H]}}", "'dry_run':{'const':true},'planned_actions':{'type':'array','items':%O{'op':{'enum':['move','remove']},'path':%T,'to':%T,'kind':{'enum':['file','directory','link','other']},'sha256':{'oneOf':[{'type':'null'},%H]}}}");
+    }
+    if bytes.equal(tool, "replace") {
+        return with_diffs(heap, b, tool, false, "%O{'path':%T,'changed':{'type':'boolean'},'replacements':%N,'bytes':%N,'before_sha256':%H,'after_sha256':%H,", "}", "'dry_run':{'const':true},'planned_actions':{'type':'array','items':%O{'op':{'const':'replace'},'path':%T,'replacements':%N,'before_sha256':%H,'after_sha256':%H,'bytes':%N,", "}}");
+    }
+    if bytes.equal(tool, "peek") {
+        return document(heap, b, tool, "{'oneOf':[%O{'path':%T,'size':%N,'binary':{'type':'boolean'},'mode':{'const':'lines'},'from':%N,'to':%N,'lines':{'type':'array','items':{'oneOf':[%O{'n':%N,'offset':%N,'text':%T},%O{'n':%N,'offset':%N,'text':{'type':'null'},'length':%N}]}},'eof':{'type':'boolean'},'truncated':{'type':'boolean'},'next':{'oneOf':[{'type':'null'},%O{'line':%N}]},'total_lines':{'oneOf':[{'type':'null'},%N]}},%O{'path':%T,'size':%N,'binary':{'type':'boolean'},'mode':{'const':'bytes'},'from':%N,'to':%N,'text':%T,'eof':{'type':'boolean'},'truncated':{'type':'boolean'},'next':{'oneOf':[{'type':'null'},%O{'byte':%N}]},'total_lines':{'type':'null'}}]}", "");
+    }
+    if bytes.equal(tool, "jsonq") {
+        return document(heap, b, tool, "{'oneOf':[%O{'pointer':%T,'exists':{'type':'boolean'}},%O{'pointer':%T,'kind':{'enum':['null','boolean','integer','float','string','array','object']}},%O{'pointer':%T,'kind':{'enum':['null','boolean','integer','float','string','array','object']},'value':{'description':'the value as the document wrote it'}},%O{'pointer':%T,'kind':{'const':'object'},'keys':{'type':'array','items':{'type':'string'}}},%O{'pointer':%T,'kind':{'enum':['string','array','object']},'length':%N}]}", "");
+    }
+    if bytes.equal(tool, "run") {
+        return document(heap, b, tool, "%O{'program':%T,'exit':{'oneOf':[{'type':'null'},%N]},'signal':{'oneOf':[{'type':'null'},%N]},'timed_out':{'type':'boolean'},'truncated':%O{'stdout':{'type':'boolean'},'stderr':{'type':'boolean'}},'stdout':%T,'stderr':%T,'milliseconds':%N}", "");
+    }
+    return document(heap, b, tool, "%O{'total':%N,'distinct':%N,'skipped':%N,'top':{'type':'array','items':%O{'key':%T,'count':{'type':'integer','minimum':1}}},'truncated':{'type':'boolean'}}", "");
+}
+
+// The file schemas/<tool>.v1.json should hold: `json.dumps(schema, indent=2)` and a newline. False when the
+// template is not JSON (a mistake in this file).
+fn render[&h, &n](heap: &!h Heap, tool: &n [byte]) -> [heap] (buffer.Buffer, bool) {
+    let raw = schema(heap, tool);
+    var out = buffer.empty(heap, 1);
+    var ok = false;
+    borrow raw as &rb in {
+        let src = buffer.bytes(rb);
+        let (tape, parsed) = devtool.tape_of(heap, src);
+        borrow tape as &tt in {
+            if parsed {
+                let (p, code) = pyjson.pretty(heap, src, contents(tt));
+                buffer.drop(heap, out);
+                out = buffer.push(heap, p, byte_of(10));
+                ok = code == 0;
+            }
+        }
+        unbox_slice(heap, tape);
+    }
+    buffer.drop(heap, raw);
+    return (out, ok);
+}
+
+fn work[&h, &d, &i](heap: &!h Heap, root: &d Dir, io: &!i Io, check: bool) -> [heap, dir_read, dir_write, file_read, file_write, io_write, err_write] int {
+    var stale = buffer.empty(heap, 256);
+    var n_stale = 0;
+    var failed = false;
+    var k = 0;
+    while k < devtool.entries(tools()) {
+        let tool = devtool.entry(tools(), k);
+        var path = buffer.append(heap, buffer.empty(heap, 64), "schemas/");
+        path = buffer.append(heap, path, tool);
+        path = buffer.append(heap, path, ".v1.json");
+        let (text, ok) = render(heap, tool);
+        borrow path as &pb in {
+            borrow text as &tb in {
+                if ok == false {
+                    devtool.err_line(io, "schemas", tool, ": the template is not JSON (a mistake in dev/schemas.cho)");
+                    failed = true;
+                } else if check {
+                    let (old, errno) = devio.read_file(heap, root, buffer.bytes(pb));
+                    borrow old as &ob in {
+                        if errno != 0 || bytes.equal(buffer.bytes(ob), buffer.bytes(tb)) == false {
+                            if n_stale > 0 {
+                                stale = buffer.append(heap, stale, ", ");
+                            }
+                            n_stale = n_stale + 1;
+                            stale = buffer.append(heap, stale, buffer.bytes(pb));
+                        }
+                    }
+                    buffer.drop(heap, old);
+                } else if devio.write_file(heap, root, buffer.bytes(pb), buffer.bytes(tb)) != 0 {
+                    devtool.err_line(io, "schemas", buffer.bytes(pb), ": cannot be written");
+                    failed = true;
+                }
+            }
+        }
+        buffer.drop(heap, text);
+        buffer.drop(heap, path);
+        k = k + 1;
+    }
+    var status = 0;
+    if failed {
+        status = 1;
+    }
+    borrow stale as &sb in {
+        if len(buffer.bytes(sb)) > 0 {
+            io.write_all(io, "stale schemas (run build/dev/schemas): ");
+            io.write_all(io, buffer.bytes(sb));
+            io.write_all(io, "\n");
+            status = 1;
+        }
+    }
+    buffer.drop(heap, stale);
+    return status;
+}
+
+fn body[&h, &g, &f, &i](heap: &!h Heap, args: &g Args, fs: &f Fs(""), io: &!i Io) -> [heap, args, fs_read(""), dir_read, dir_write, file_read, file_write, io_write, err_write] int {
+    var check = false;
+    var k = 1;
+    while k < arg_count(args) {
+        if bytes.equal(arg(args, k), "--check") {
+            check = true;
+        } else {
+            io.error_all(io, "usage: schemas [--check]   (run in the repository's root)\n");
+            return 2;
+        }
+        k = k + 1;
+    }
+    var status = 1;
+    match open_dir(fs, ".") {
+        DirOpened::Failed(errno) => {
+            devtool.exit_line(io, "schemas: the working directory cannot be opened");
+        }
+        DirOpened::Ok(d) => {
+            var held = d;
+            borrow held as &root in {
+                status = work(heap, root, io, check);
+            }
+            dir_close(held);
+        }
+    }
+    return status;
+}
+
+fn main(world: World) -> [] int {
+    let Split { io, ffi, fs, heap, args, out, ports, clock, signals, exec, tty, camera, mic, speaker } = split(world);
+    // No foreign code, no network, no programs, no clock, no signals, no devices: the files beneath the working
+    // directory.
+    release(ffi);
+    release(out);
+    release(ports);
+    release(clock);
+    release(signals);
+    release(exec);
+    release(tty);
+    release(camera);
+    release(mic);
+    release(speaker);
+    var status = 0;
+    borrow mut heap as &!h in {
+        borrow args as &g in {
+            borrow fs as &f in {
+                borrow mut io as &!i in {
+                    status = body(h, g, f, i);
+                }
+            }
+        }
+    }
+    release(heap);
+    release(args);
+    release(fs);
+    release(io);
+    return status;
+}

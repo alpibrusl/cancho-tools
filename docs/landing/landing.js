@@ -1,5 +1,5 @@
 // The landing page's behaviour: a replay of a real session, two tabs, a copy button and a few reveals. No dependencies.
-// The session itself (window.CFLOW) is written by scripts/site.py from what the built tools printed.
+// The session itself (window.CFLOW) is written by dev/site.cho (dev/lib/landing.cho) from what the built tools printed.
 (function () {
   var doc = document, root = doc.documentElement;
   root.classList.remove("nojs");

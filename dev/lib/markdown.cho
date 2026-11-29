@@ -1,0 +1,501 @@
+edition 12;
+module dev.markdown;
+
+import std.buffer;
+import std.bytes;
+import dev.devtool;
+import dev.text;
+
+// `dev.markdown` -- the Markdown converter of `dev/site`, the subset README.md uses (headings, paragraphs, lists,
+// tables, fenced code, inline code, bold, italics, links) and nothing else; anything it does not know is escaped
+// and shown as text, never dropped. It is scripts/site.py's `markdown` and `inline`, rule for rule: each regular
+// expression of the Python is a scan here, written to match where the expression matched (the leftmost match,
+// then on from its end), which the comment above each scan states.
+//
+// One difference: a line that starts a paragraph and also matches the paragraph's stop pattern (`#x`, `#######`,
+// or a `|` line with no separator line after it) made the Python loop for ever; here it is a paragraph of one line.
+
+pub fn repo() -> [] &static [byte] {
+    return "https://github.com/alpibrusl/cancho-tools";
+}
+
+// A link `[text](target)` at or after `from`: where it starts, where its `]` is and where it ends (one past its
+// `)`), or -1 as the start. `\[[^\]]+\]\(([^)\s]+)\)`.
+fn find_link[&t](t: &t [byte], from: int) -> [] (int, int, int) {
+    var p = from;
+    while p < len(t) {
+        if int_of(t[p]) == 91 {
+            var q = p + 1;
+            while q < len(t) && int_of(t[q]) != 93 {
+                q = q + 1;
+            }
+            if q > p + 1 && q + 1 < len(t) && int_of(t[q + 1]) == 40 {
+                var r = q + 2;
+                while r < len(t) && int_of(t[r]) != 41 && text.is_space(int_of(t[r])) == false {
+                    r = r + 1;
+                }
+                if r > q + 2 && r < len(t) && int_of(t[r]) == 41 {
+                    return (p, q, r + 1);
+                }
+            }
+        }
+        p = p + 1;
+    }
+    return (0 - 1, 0, 0);
+}
+
+// A code span at or after `from`: its opening and closing backtick, or -1. `` `[^`]+` ``.
+fn find_code[&t](t: &t [byte], from: int) -> [] (int, int) {
+    var p = from;
+    while p < len(t) {
+        if int_of(t[p]) == 96 {
+            let q = devtool.find_from(t, "`", p + 1);
+            if q < 0 {
+                return (0 - 1, 0);
+            }
+            if q > p + 1 {
+                return (p, q);
+            }
+            p = q;
+        } else {
+            p = p + 1;
+        }
+    }
+    return (0 - 1, 0);
+}
+
+// `re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", s)`, appended.
+fn strong[&h, &s](heap: &!h Heap, out: buffer.Buffer, s: &s [byte]) -> [heap] buffer.Buffer {
+    var b = out;
+    var p = 0;
+    while p < len(s) {
+        var done = false;
+        if int_of(s[p]) == 42 && p + 1 < len(s) && int_of(s[p + 1]) == 42 {
+            var q = p + 2;
+            while q < len(s) && int_of(s[q]) != 42 {
+                q = q + 1;
+            }
+            if q > p + 2 && q + 1 < len(s) && int_of(s[q + 1]) == 42 {
+                b = buffer.append(heap, b, "<strong>");
+                b = buffer.append(heap, b, s[p + 2..q]);
+                b = buffer.append(heap, b, "</strong>");
+                p = q + 2;
+                done = true;
+            }
+        }
+        if done == false {
+            b = buffer.push(heap, b, s[p]);
+            p = p + 1;
+        }
+    }
+    return b;
+}
+
+// Is the code point `c` (-1 for none) one of `[\w*]`?
+fn word_or_star(c: int) -> [] bool {
+    return c == 42 || c >= 0 && text.is_word_point(c);
+}
+
+// `re.sub(r"(?<![\w*])\*([^*\s][^*]*)\*(?![\w*])", r"<em>\1</em>", s)`, appended. The closing `*` can only be the
+// first one after the opening, since the text between holds none.
+fn em[&h, &s](heap: &!h Heap, out: buffer.Buffer, s: &s [byte]) -> [heap] buffer.Buffer {
+    var b = out;
+    var p = 0;
+    while p < len(s) {
+        var done = false;
+        if int_of(s[p]) == 42 && p + 1 < len(s) && word_or_star(text.point_before(s, p)) == false {
+            let c = int_of(s[p + 1]);
+            if c != 42 && text.is_space(c) == false {
+                let q = devtool.find_from(s, "*", p + 1);
+                if q > 0 && word_or_star(text.point_at(s, q + 1)) == false {
+                    b = buffer.append(heap, b, "<em>");
+                    b = buffer.append(heap, b, s[p + 1..q]);
+                    b = buffer.append(heap, b, "</em>");
+                    p = q + 1;
+                    done = true;
+                }
+            }
+        }
+        if done == false {
+            b = buffer.push(heap, b, s[p]);
+            p = p + 1;
+        }
+    }
+    return b;
+}
+
+// Text that is not code: escaped (`quote=False`), then bold, then italics.
+fn plain[&h, &s](heap: &!h Heap, out: buffer.Buffer, s: &s [byte]) -> [heap] buffer.Buffer {
+    let escaped = text.escape(heap, buffer.empty(heap, len(s) + 16), s, false);
+    var b = out;
+    borrow escaped as &eb in {
+        let bold = strong(heap, buffer.empty(heap, len(s) + 32), buffer.bytes(eb));
+        borrow bold as &bb in {
+            b = em(heap, b, buffer.bytes(bb));
+        }
+        buffer.drop(heap, bold);
+    }
+    buffer.drop(heap, escaped);
+    return b;
+}
+
+// A README link resolves on GitHub; on the site it must point there too (`link`).
+pub fn link[&h, &t](heap: &!h Heap, out: buffer.Buffer, target: &t [byte]) -> [heap] buffer.Buffer {
+    var scheme = 0;
+    while scheme < len(target) && bytes.is_lower(int_of(target[scheme])) {
+        scheme = scheme + 1;
+    }
+    let absolute = scheme > 0 && scheme < len(target) && int_of(target[scheme]) == 58;
+    if absolute || bytes.starts_with(target, "#") {
+        return text.escape(heap, out, target, true);
+    }
+    var whole = buffer.append(heap, buffer.empty(heap, len(target) + 64), repo());
+    whole = buffer.append(heap, whole, "/blob/main/");
+    whole = buffer.append(heap, whole, target);
+    var b = out;
+    borrow whole as &wb in {
+        b = text.escape(heap, b, buffer.bytes(wb), true);
+    }
+    buffer.drop(heap, whole);
+    return b;
+}
+
+// Escape, then mark up links (whose text may hold code), code spans, bold and italics (`inline`), appended.
+pub fn inline[&h, &t](heap: &!h Heap, out: buffer.Buffer, t: &t [byte]) -> [heap] buffer.Buffer {
+    let (s0, q0, e0) = find_link(t, 0);
+    var b = out;
+    if s0 >= 0 {
+        var from = 0;
+        var s = s0;
+        var q = q0;
+        var e = e0;
+        while s >= 0 {
+            b = inline(heap, b, t[from..s]);
+            b = buffer.append(heap, b, "<a href=\"");
+            b = link(heap, b, t[q + 2..e - 1]);
+            b = buffer.append(heap, b, "\">");
+            b = inline(heap, b, t[s + 1..q]);
+            b = buffer.append(heap, b, "</a>");
+            from = e;
+            let (s2, q2, e2) = find_link(t, from);
+            s = s2;
+            q = q2;
+            e = e2;
+        }
+        return inline(heap, b, t[from..len(t)]);
+    }
+    // Code spans first, so nothing inside them is touched.
+    var from = 0;
+    let (f0, f1) = find_code(t, 0);
+    var c0 = f0;
+    var c1 = f1;
+    while c0 >= 0 {
+        b = plain(heap, b, t[from..c0]);
+        b = buffer.append(heap, b, "<code>");
+        b = text.escape(heap, b, t[c0 + 1..c1], true);
+        b = buffer.append(heap, b, "</code>");
+        from = c1 + 1;
+        let (n0, n1) = find_code(t, from);
+        c0 = n0;
+        c1 = n1;
+    }
+    return plain(heap, b, t[from..len(t)]);
+}
+
+// `text` without trailing whitespace (`str.rstrip()`).
+fn rstrip[&t](t: &t [byte]) -> [] &t [byte] {
+    var end = len(t);
+    while end > 0 && text.is_space(int_of(t[end - 1])) {
+        end = end - 1;
+    }
+    return t[0..end];
+}
+
+// How many decimal digits `t` starts with.
+fn digits[&t](t: &t [byte]) -> [] int {
+    var k = 0;
+    while k < len(t) && bytes.is_digit(int_of(t[k])) {
+        k = k + 1;
+    }
+    return k;
+}
+
+// `re.match(r"^[*-] ", line)`.
+fn is_bullet[&t](t: &t [byte]) -> [] bool {
+    return len(t) >= 2 && (int_of(t[0]) == 42 || int_of(t[0]) == 45) && int_of(t[1]) == 32;
+}
+
+// `re.match(r"^\d+\. ", line)`: the length of the marker, or 0.
+fn numbered[&t](t: &t [byte]) -> [] int {
+    let d = digits(t);
+    if d > 0 && d + 1 < len(t) && int_of(t[d]) == 46 && int_of(t[d + 1]) == 32 {
+        return d + 2;
+    }
+    return 0;
+}
+
+// `re.match(r"^(#{1,6}) (.*)$", line)`: the level, or 0.
+fn heading_level[&t](t: &t [byte]) -> [] int {
+    var k = 0;
+    while k < len(t) && int_of(t[k]) == 35 {
+        k = k + 1;
+    }
+    if k >= 1 && k <= 6 && k < len(t) && int_of(t[k]) == 32 {
+        return k;
+    }
+    return 0;
+}
+
+// `re.match(r"^\|[\s:|-]+\|$", line.strip())`.
+fn is_separator[&t](line: &t [byte]) -> [] bool {
+    let t = text.strip(line);
+    if len(t) < 3 || int_of(t[0]) != 124 || int_of(t[len(t) - 1]) != 124 {
+        return false;
+    }
+    var k = 1;
+    while k < len(t) - 1 {
+        let c = int_of(t[k]);
+        if c != 58 && c != 124 && c != 45 && text.is_space(c) == false {
+            return false;
+        }
+        k = k + 1;
+    }
+    return true;
+}
+
+// Does a paragraph stop before this line (`^(#|```|\||[*-] |\d+\. )`)?
+fn stops_paragraph[&t](t: &t [byte]) -> [] bool {
+    return bytes.starts_with(t, "#") || bytes.starts_with(t, "```") || bytes.starts_with(t, "|") || is_bullet(t) || numbered(t) > 0;
+}
+
+// A heading's `id`: `re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")`, appended.
+fn slug[&h, &t](heap: &!h Heap, out: buffer.Buffer, title: &t [byte]) -> [heap] buffer.Buffer {
+    var b = out;
+    var pending = false;
+    var any = false;
+    var k = 0;
+    while k < len(title) {
+        let c = bytes.to_lower(int_of(title[k]));
+        if bytes.is_lower(c) || bytes.is_digit(c) {
+            if pending && any {
+                b = buffer.push(heap, b, byte_of(45));
+            }
+            b = buffer.push(heap, b, byte_of(c));
+            pending = false;
+            any = true;
+        } else if c < 128 || c >= 192 {
+            pending = true;
+        }
+        k = k + 1;
+    }
+    return b;
+}
+
+// One row of a table: its cells, each stripped, NUL-ended (`split_row`). A `|` inside a code span is not a column
+// boundary, and `\|` is a `|` in the cell.
+fn split_row[&h, &t](heap: &!h Heap, line: &t [byte]) -> [heap] buffer.Buffer {
+    var body = text.strip(line);
+    if bytes.starts_with(body, "|") {
+        body = body[1..len(body)];
+    }
+    if bytes.ends_with(body, "|") && bytes.ends_with(body, "\\|") == false {
+        body = body[0..len(body) - 1];
+    }
+    var cells = buffer.empty(heap, len(body) + 16);
+    var cell = buffer.empty(heap, 64);
+    var code = false;
+    var i = 0;
+    while i < len(body) {
+        let c = int_of(body[i]);
+        if c == 92 && i + 1 < len(body) && int_of(body[i + 1]) == 124 {
+            cell = buffer.push(heap, cell, byte_of(124));
+            i = i + 2;
+        } else {
+            if c == 96 {
+                code = code == false;
+            }
+            if c == 124 && code == false {
+                borrow cell as &cb in {
+                    cells = buffer.append(heap, cells, text.strip(buffer.bytes(cb)));
+                }
+                cells = buffer.push(heap, cells, byte_of(0));
+                buffer.drop(heap, cell);
+                cell = buffer.empty(heap, 64);
+            } else {
+                cell = buffer.push(heap, cell, body[i]);
+            }
+            i = i + 1;
+        }
+    }
+    borrow cell as &cb in {
+        cells = buffer.append(heap, cells, text.strip(buffer.bytes(cb)));
+    }
+    buffer.drop(heap, cell);
+    return buffer.push(heap, cells, byte_of(0));
+}
+
+// The NUL-ended cells of a row, each as `<open>inline(cell)</close>`, appended.
+fn cells_of[&h, &r, &o, &c](heap: &!h Heap, out: buffer.Buffer, row: &r [byte], open: &o [byte], close: &c [byte]) -> [heap] buffer.Buffer {
+    var b = out;
+    var n = 1;
+    let count = bytes.count_byte(row, 0);
+    while n <= count {
+        b = buffer.append(heap, b, open);
+        b = inline(heap, b, bytes.field(row, 0, n));
+        b = buffer.append(heap, b, close);
+        n = n + 1;
+    }
+    return b;
+}
+
+// The line `i` of the `\n`-split text (Python's `text.split("\n")[i]`).
+fn line_of[&t](t: &t [byte], i: int) -> [] &t [byte] {
+    return bytes.field(t, 10, i + 1);
+}
+
+fn count_lines[&t](t: &t [byte]) -> [] int {
+    return bytes.count_byte(t, 10) + 1;
+}
+
+// The README as HTML, the blocks joined by `\n` (`markdown`), appended.
+pub fn markdown[&h, &t](heap: &!h Heap, out: buffer.Buffer, t: &t [byte]) -> [heap] buffer.Buffer {
+    let n = count_lines(t);
+    var b = out;
+    var first = true;
+    var i = 0;
+    while i < n {
+        let line = line_of(t, i);
+        // A one-line HTML comment (a generated section's marker), the logo line (raw HTML) and a badge line (an
+        // image link) show nothing.
+        let hidden = bytes.starts_with(line, "<!--") && bytes.ends_with(rstrip(line), "-->") || bytes.starts_with(line, "<p align=\"center\"><img") || bytes.starts_with(line, "[![") && bytes.ends_with(rstrip(line), ")");
+        let level = heading_level(line);
+        if hidden {
+            i = i + 1;
+        } else if len(text.strip(line)) == 0 {
+            // A blank line matches none of the blocks below, so it is skipped here rather than after them.
+            i = i + 1;
+        } else {
+            if first == false {
+                b = buffer.push(heap, b, byte_of(10));
+            }
+            first = false;
+            if bytes.starts_with(line, "```") {
+                var j = i + 1;
+                while j < n && bytes.starts_with(line_of(t, j), "```") == false {
+                    j = j + 1;
+                }
+                var code = buffer.empty(heap, 1024);
+                var k = i + 1;
+                while k < j {
+                    if k > i + 1 {
+                        code = buffer.push(heap, code, byte_of(10));
+                    }
+                    code = buffer.append(heap, code, line_of(t, k));
+                    k = k + 1;
+                }
+                b = buffer.append(heap, b, "<pre><code>");
+                borrow code as &cb in {
+                    b = text.escape(heap, b, buffer.bytes(cb), true);
+                }
+                buffer.drop(heap, code);
+                b = buffer.append(heap, b, "</code></pre>");
+                i = j + 1;
+            } else if level > 0 {
+                let title = line[level + 1..len(line)];
+                b = buffer.append(heap, b, "<h");
+                b = buffer.push_nat(heap, b, level);
+                b = buffer.append(heap, b, " id=\"");
+                b = slug(heap, b, title);
+                b = buffer.append(heap, b, "\">");
+                b = inline(heap, b, title);
+                b = buffer.append(heap, b, "</h");
+                b = buffer.push_nat(heap, b, level);
+                b = buffer.append(heap, b, ">");
+                i = i + 1;
+            } else if bytes.starts_with(line, "|") && i + 1 < n && is_separator(line_of(t, i + 1)) {
+                b = buffer.append(heap, b, "<div class=\"table-wrap\"><table><thead><tr>");
+                let head = split_row(heap, line);
+                borrow head as &hb in {
+                    b = cells_of(heap, b, buffer.bytes(hb), "<th>", "</th>");
+                }
+                buffer.drop(heap, head);
+                b = buffer.append(heap, b, "</tr></thead><tbody>");
+                var j = i + 2;
+                while j < n && bytes.starts_with(line_of(t, j), "|") {
+                    let row = split_row(heap, line_of(t, j));
+                    b = buffer.append(heap, b, "<tr>");
+                    borrow row as &rb in {
+                        b = cells_of(heap, b, buffer.bytes(rb), "<td>", "</td>");
+                    }
+                    buffer.drop(heap, row);
+                    b = buffer.append(heap, b, "</tr>");
+                    j = j + 1;
+                }
+                b = buffer.append(heap, b, "</tbody></table></div>");
+                i = j;
+            } else if is_bullet(line) || numbered(line) > 0 {
+                // `*`/`-` items continue on lines indented two spaces, numbered items on lines indented three.
+                let ordered = is_bullet(line) == false;
+                var items = buffer.empty(heap, 1024);
+                var j = i;
+                var more = true;
+                while j < n && more {
+                    let l = line_of(t, j);
+                    if ordered && numbered(l) > 0 {
+                        if j > i {
+                            items = buffer.push(heap, items, byte_of(0));
+                        }
+                        items = buffer.append(heap, items, text.strip(l[numbered(l)..len(l)]));
+                        j = j + 1;
+                    } else if ordered == false && is_bullet(l) {
+                        if j > i {
+                            items = buffer.push(heap, items, byte_of(0));
+                        }
+                        items = buffer.append(heap, items, text.strip(l[2..len(l)]));
+                        j = j + 1;
+                    } else if (ordered && bytes.starts_with(l, "   ") || ordered == false && bytes.starts_with(l, "  ")) && len(text.strip(l)) > 0 {
+                        items = buffer.push(heap, items, byte_of(32));
+                        items = buffer.append(heap, items, text.strip(l));
+                        j = j + 1;
+                    } else {
+                        more = false;
+                    }
+                }
+                items = buffer.push(heap, items, byte_of(0));
+                if ordered {
+                    b = buffer.append(heap, b, "<ol>");
+                } else {
+                    b = buffer.append(heap, b, "<ul>");
+                }
+                borrow items as &ib in {
+                    b = cells_of(heap, b, buffer.bytes(ib), "<li>", "</li>");
+                }
+                buffer.drop(heap, items);
+                if ordered {
+                    b = buffer.append(heap, b, "</ol>");
+                } else {
+                    b = buffer.append(heap, b, "</ul>");
+                }
+                i = j;
+            } else {
+                var para = buffer.empty(heap, 1024);
+                var j = i;
+                while j < n && len(text.strip(line_of(t, j))) > 0 && (stops_paragraph(line_of(t, j)) == false || j == i) {
+                    if j > i {
+                        para = buffer.push(heap, para, byte_of(32));
+                    }
+                    para = buffer.append(heap, para, text.strip(line_of(t, j)));
+                    j = j + 1;
+                }
+                b = buffer.append(heap, b, "<p>");
+                borrow para as &pb in {
+                    b = inline(heap, b, buffer.bytes(pb));
+                }
+                buffer.drop(heap, para);
+                b = buffer.append(heap, b, "</p>");
+                i = j;
+            }
+        }
+    }
+    return b;
+}

@@ -3,10 +3,12 @@
 dev/package (the published contract store, .cancho-vcs) and dev/mcp (the MCP
 server's definitions, generated/mcp/tools.cho); and the two that build a tool
 with a literal baked in, dev/variant (D14) and dev/run_build (`run`'s programs
-directory). They replaced scripts/manifest.py, scripts/package.py,
-scripts/mcp.py, scripts/variant.py and scripts/run_build.py and were checked
-byte for byte against them before those were removed (the pull requests that
-added dev/ and its second half).
+directory); and dev/schemas (schemas/) and dev/demo_race (the race's sections
+of README.md and docs/reference.md). They replaced scripts/manifest.py,
+scripts/package.py, scripts/mcp.py, scripts/variant.py, scripts/run_build.py,
+scripts/schemas.py and scripts/demo_race.py and were checked byte for byte
+against them before those were removed (the pull requests that added dev/, its
+second half, and the third with dev/site, whose test is test_site.py).
 
 Each case runs on a copy of the repository, so nothing here writes to the
 checkout: a stale file is caught by --check, a regeneration puts back exactly
@@ -147,6 +149,47 @@ class Dev(unittest.TestCase):
             self.assertEqual(f.read(), committed)
         p = subprocess.run([mcp, "--check", "--build-dir", str(BIN)], cwd=repo, capture_output=True, text=True)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+    def test_schemas_catch_a_changed_byte_and_regenerate_the_committed_files(self):
+        repo = self.copy()
+        schemas = devprog.program("schemas")
+        path = os.path.join(repo, "schemas", "tally.v1.json")
+        with open(path, "rb") as f:
+            committed = f.read()
+        with open(path, "wb") as f:
+            f.write(committed.replace(b'"minimum": 0', b'"minimum": 1', 1))
+        p = subprocess.run([schemas, "--check"], cwd=repo, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertEqual(p.stdout, "stale schemas (run build/dev/schemas): schemas/tally.v1.json\n")
+        p = subprocess.run([schemas], cwd=repo, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), committed)
+        p = subprocess.run([schemas, "--check"], cwd=repo, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+    def test_demo_race_catches_a_stale_section_and_rewrites_it(self):
+        repo = self.copy()
+        demo = devprog.program("demo_race")
+        build = str(BIN.resolve())
+        readme = os.path.join(repo, "README.md")
+        with open(readme, "rb") as f:
+            committed = f.read()
+        with open(readme, "wb") as f:
+            f.write(committed.replace(b"# exit status 5", b"# exit status 6", 1))
+        p = subprocess.run([demo, "--build", build, "--check"], cwd=repo, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("README.md's generated section is not what the script prints", p.stderr)
+        p = subprocess.run([demo, "--build", build, "--update-readme"], cwd=repo, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        with open(readme, "rb") as f:
+            self.assertEqual(f.read(), committed)
+        p = subprocess.run([demo, "--build", build, "--check"], cwd=repo, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertFalse(os.path.exists(os.path.join(repo, "build", ".demo-race.tmp")))
+        p = subprocess.run([demo, "--build", "build", "--check"], cwd=repo, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        self.assertIn("usage:", p.stderr)
 
     def test_the_bakers_refuse_a_directory_that_is_not_absolute_and_normal(self):
         for bad in ["relative/dir", "/", "/a/../b", '/a"b', "/a/./b", "/a/", "///a"]:

@@ -1,6 +1,6 @@
 name: pages
 
-# The site is generated from the tools a build produces (scripts/site.py reads
+# The site is generated from the tools a build produces (dev/site.cho reads
 # each tool's `introspect`), so it is rebuilt from main on every push and can
 # never describe a binary that does not exist.
 
@@ -39,9 +39,13 @@ jobs:
         working-directory: tools
         run: cancho build
 
+      # dev/site is a cancho program; it runs the built tools, given as an absolute path.
       - name: Generate the site
         working-directory: tools
-        run: python3 scripts/site.py --out site
+        run: |
+          mkdir -p build/dev
+          cancho build dev/site.cho dev/lib/*.cho contract/*.cho --std -o build/dev/site
+          build/dev/site --build "$PWD/build" --out site
 
       - uses: actions/configure-pages@v5
 

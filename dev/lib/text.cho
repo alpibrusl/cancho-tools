@@ -1,0 +1,206 @@
+edition 12;
+module dev.text;
+
+import std.buffer;
+import std.bytes;
+import std.utf8;
+
+// `dev.text` -- what `dev/demo_race` and `dev/site` do to text as the Python scripts they replaced did it:
+// `str.strip`, `str.isalnum` and the regular expressions' `\w`, `shlex.quote`, `html.escape`, the shortening of a
+// 64-digit hash, and a line of a `\n`-joined list.
+//
+// Python decides "whitespace", "alphanumeric" and "word character" from the Unicode database, which is not here.
+// What this does: ASCII exactly; past ASCII a code point is a letter (so alphanumeric and a word character) unless
+// it is in a block of punctuation and symbols -- Latin-1's U+0080..U+00BF and the signs U+00D7 and U+00F7,
+// U+2000..U+2BFF (punctuation, arrows, mathematical and technical signs, box drawing, shapes, dingbats) and
+// U+3000..U+303F. A letter-like sign in those blocks (`ª`, `µ`, `²`, `ℓ`) is answered wrongly; none occurs in what
+// these programs read. `strip` removes the ASCII whitespace Python removes (`\t\n\v\f\r`, the space and
+// U+001C..U+001F) and no other.
+
+// Is `c` (a byte) whitespace for Python's `str.strip`?
+pub fn is_space(c: int) -> [] bool {
+    return c == 32 || c >= 9 && c <= 13 || c >= 28 && c <= 31;
+}
+
+// `text` without leading or trailing whitespace, as Python's `str.strip()`.
+pub fn strip[&t](text: &t [byte]) -> [] &t [byte] {
+    var at = 0;
+    while at < len(text) && is_space(int_of(text[at])) {
+        at = at + 1;
+    }
+    var end = len(text);
+    while end > at && is_space(int_of(text[end - 1])) {
+        end = end - 1;
+    }
+    return text[at..end];
+}
+
+// `text` without trailing newlines, as Python's `str.rstrip("\n")`.
+pub fn rstrip_newlines[&t](text: &t [byte]) -> [] &t [byte] {
+    var end = len(text);
+    while end > 0 && int_of(text[end - 1]) == 10 {
+        end = end - 1;
+    }
+    return text[0..end];
+}
+
+// Is the code point `p` alphanumeric (`str.isalnum`)? See the comment at the top for what past ASCII means.
+pub fn is_alnum_point(p: int) -> [] bool {
+    if p < 128 {
+        return bytes.is_alpha(p) || bytes.is_digit(p);
+    }
+    if p < 192 || p == 215 || p == 247 {
+        return false;
+    }
+    if p >= 8192 && p < 11264 {
+        return false;
+    }
+    if p >= 12288 && p < 12352 {
+        return false;
+    }
+    return true;
+}
+
+// Is the code point `p` a word character (a regular expression's `\w`)?
+pub fn is_word_point(p: int) -> [] bool {
+    return p == 95 || is_alnum_point(p);
+}
+
+// The code point that ends just before byte `at` of `text`, or -1 at the start (or before bytes that are not UTF-8).
+pub fn point_before[&t](text: &t [byte], at: int) -> [] int {
+    if at <= 0 {
+        return 0 - 1;
+    }
+    var k = at - 1;
+    while k > 0 && at - k < 4 && int_of(text[k]) >= 128 && int_of(text[k]) < 192 {
+        k = k - 1;
+    }
+    match utf8.decode(text, k) {
+        utf8.Step::Code(point, width) => {
+            if k + width == at {
+                return point;
+            }
+            return 0 - 1;
+        }
+        utf8.Step::Invalid(n) => {
+            return 0 - 1;
+        }
+    }
+}
+
+// The code point that starts at byte `at` of `text`, or -1 at the end (or at bytes that are not UTF-8).
+pub fn point_at[&t](text: &t [byte], at: int) -> [] int {
+    if at >= len(text) {
+        return 0 - 1;
+    }
+    match utf8.decode(text, at) {
+        utf8.Step::Code(point, width) => {
+            return point;
+        }
+        utf8.Step::Invalid(n) => {
+            return 0 - 1;
+        }
+    }
+}
+
+fn is_hex_lower(c: int) -> [] bool {
+    return bytes.is_digit(c) || c >= 97 && c <= 102;
+}
+
+// `text` with every 64-digit lowercase hash that does not follow a letter or digit shortened to its first `keep`
+// digits and `…`, appended (scripts/demo_race.py's `short`).
+pub fn short[&h, &t](heap: &!h Heap, out: buffer.Buffer, text: &t [byte], keep: int) -> [heap] buffer.Buffer {
+    var b = out;
+    var i = 0;
+    while i < len(text) {
+        var hash = i + 64 <= len(text) && is_alnum_point(point_before(text, i)) == false;
+        var k = i;
+        while hash && k < i + 64 {
+            if is_hex_lower(int_of(text[k])) == false {
+                hash = false;
+            }
+            k = k + 1;
+        }
+        if hash {
+            b = buffer.append(heap, b, text[i..i + keep]);
+            b = buffer.append(heap, b, "…");
+            i = i + 64;
+        } else {
+            b = buffer.push(heap, b, text[i]);
+            i = i + 1;
+        }
+    }
+    return b;
+}
+
+// Is `c` (a byte) one `shlex.quote` leaves bare (`[\w@%+=:,./-]`, ASCII)?
+fn is_safe(c: int) -> [] bool {
+    return bytes.is_alpha(c) || bytes.is_digit(c) || c == 95 || c == 64 || c == 37 || c == 43 || c == 61 || c == 58 || c == 44 || c == 46 || c == 47 || c == 45;
+}
+
+// `shlex.quote(word)`, appended.
+pub fn quote[&h, &w](heap: &!h Heap, out: buffer.Buffer, word: &w [byte]) -> [heap] buffer.Buffer {
+    if len(word) == 0 {
+        return buffer.append(heap, out, "''");
+    }
+    var safe = true;
+    var k = 0;
+    while k < len(word) {
+        if is_safe(int_of(word[k])) == false {
+            safe = false;
+        }
+        k = k + 1;
+    }
+    if safe {
+        return buffer.append(heap, out, word);
+    }
+    var b = buffer.push(heap, out, byte_of(39));
+    k = 0;
+    while k < len(word) {
+        if int_of(word[k]) == 39 {
+            b = buffer.append(heap, b, "'\"'\"'");
+        } else {
+            b = buffer.push(heap, b, word[k]);
+        }
+        k = k + 1;
+    }
+    return buffer.push(heap, b, byte_of(39));
+}
+
+// `html.escape(text, quote)`, appended: `&`, `<` and `>`, and with `quote` also `"` and `'`.
+pub fn escape[&h, &t](heap: &!h Heap, out: buffer.Buffer, text: &t [byte], quote: bool) -> [heap] buffer.Buffer {
+    var b = out;
+    var k = 0;
+    while k < len(text) {
+        let c = int_of(text[k]);
+        if c == 38 {
+            b = buffer.append(heap, b, "&amp;");
+        } else if c == 60 {
+            b = buffer.append(heap, b, "&lt;");
+        } else if c == 62 {
+            b = buffer.append(heap, b, "&gt;");
+        } else if quote && c == 34 {
+            b = buffer.append(heap, b, "&quot;");
+        } else if quote && c == 39 {
+            b = buffer.append(heap, b, "&#x27;");
+        } else {
+            b = buffer.push(heap, b, text[k]);
+        }
+        k = k + 1;
+    }
+    return b;
+}
+
+// `text` and a newline, appended (one element of a list Python joined with `\n` and ended with one).
+pub fn line[&h, &t](heap: &!h Heap, out: buffer.Buffer, text: &t [byte]) -> [heap] buffer.Buffer {
+    return buffer.push(heap, buffer.append(heap, out, text), byte_of(10));
+}
+
+// The first line of `text` (all of it when it has no newline).
+pub fn first_line[&t](text: &t [byte]) -> [] &t [byte] {
+    let k = bytes.find(text, "\n");
+    if k < 0 {
+        return text;
+    }
+    return text[0..k];
+}

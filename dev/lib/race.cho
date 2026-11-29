@@ -1,0 +1,162 @@
+edition 12;
+module dev.race;
+
+import std.buffer;
+import std.bytes;
+import std.dirs;
+import std.json;
+import std.process;
+import dev.devio;
+import dev.devtool;
+import dev.pyjson;
+import dev.text;
+
+// `dev.race` -- what `dev/demo_race` and `dev/site` share: running a built tool in a scratch directory, reading
+// members of the JSON it printed, and the scratch directories themselves (beneath `build/`, removed before and
+// after a run).
+
+// A `\n`-joined list of arguments as `std.process` entries, and false when one could not be added.
+pub fn argv_of[&h, &l](heap: &!h Heap, list: &l [byte]) -> [heap] (process.Argv, bool) {
+    var argv = process.argv(heap, 4096);
+    var ok = true;
+    var k = 0;
+    while k < devtool.entries(list) {
+        let (na, ne) = process.add(heap, argv, devtool.entry(list, k));
+        argv = na;
+        ok = ok && ne == 0;
+        k = k + 1;
+    }
+    return (argv, ok);
+}
+
+// Run the tool `<build>/<name>` with the `\n`-joined `args`, `input` on its standard input, in `work`. Its exit
+// status (-1 when it could not be started, -2 when it was killed) and its standard output, stripped of the
+// whitespace around it (Python's `stdout.decode().strip()`).
+pub fn tool[&h, &x, &c, &w, &b, &n, &a, &s](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, work: &w Dir, build: &b [byte], name: &n [byte], args: &a [byte], input: &s [byte]) -> [heap, exec(""), clock, poll] (int, buffer.Buffer) {
+    var path = buffer.append(heap, buffer.empty(heap, 256), build);
+    path = buffer.push(heap, path, byte_of(47));
+    path = buffer.append(heap, path, name);
+    let (argv, ok) = argv_of(heap, args);
+    var code = 0 - 1;
+    var answer = buffer.empty(heap, 1024);
+    borrow path as &pb in {
+        borrow argv as &ab in {
+            if ok {
+                let (out, err, ran) = devio.run_with(heap, exec, clock, work, buffer.bytes(pb), process.list(ab), input);
+                code = ran.code;
+                borrow out as &ob in {
+                    answer = buffer.append(heap, answer, text.strip(buffer.bytes(ob)));
+                }
+                buffer.drop(heap, out);
+                buffer.drop(heap, err);
+            }
+        }
+    }
+    process.drop(heap, argv);
+    buffer.drop(heap, path);
+    return (code, answer);
+}
+
+// The node at the `/`-joined `keys` beneath node `at` (each an object member), or -1.
+pub fn node_at[&s, &t, &k](src: &s [byte], tape: &t [int], at: int, keys: &k [byte]) -> [] int {
+    var node = at;
+    var n = 1;
+    let count = bytes.count_byte(keys, 47) + 1;
+    while n <= count && node >= 0 {
+        if json.is_object(tape, node) == false {
+            return 0 - 1;
+        }
+        node = json.get(src, tape, node, bytes.field(keys, 47, n));
+        n = n + 1;
+    }
+    return node;
+}
+
+// The decoded string at the `/`-joined `keys` of the document `src`, and false when there is none.
+pub fn text_at[&h, &s, &t, &k](heap: &!h Heap, src: &s [byte], tape: &t [int], keys: &k [byte]) -> [heap] (buffer.Buffer, bool) {
+    let node = node_at(src, tape, 0, keys);
+    if node < 0 || json.is_string(tape, node) == false {
+        return (buffer.empty(heap, 1), false);
+    }
+    return (devtool.text_of(heap, src, tape, node), true);
+}
+
+// The node at `keys` of the document `src` written as Python's `json.dumps` in `style` (`dev.pyjson`), appended,
+// and false when there is none or it cannot be written so.
+pub fn value_at[&h, &s, &t, &k](heap: &!h Heap, out: buffer.Buffer, src: &s [byte], tape: &t [int], keys: &k [byte], style: int) -> [heap] (buffer.Buffer, bool) {
+    let node = node_at(src, tape, 0, keys);
+    if node < 0 {
+        return (out, false);
+    }
+    let (b, code) = pyjson.put_value(heap, out, src, tape, node, 0 - 1, style);
+    return (b, code == 0);
+}
+
+// `{"k1":v1,...}`, the members `keys` (`\n`-joined) of the object at the `/`-joined `at` of the document `src`, in
+// `style`, appended (scripts/demo_race.py's `fields`). False when one is missing.
+pub fn fields[&h, &s, &t, &a, &k](heap: &!h Heap, out: buffer.Buffer, src: &s [byte], tape: &t [int], at: &a [byte], keys: &k [byte], style: int) -> [heap] (buffer.Buffer, bool) {
+    var obj = 0;
+    if len(at) > 0 {
+        obj = node_at(src, tape, 0, at);
+    }
+    var b = buffer.push(heap, out, byte_of(123));
+    var ok = obj >= 0;
+    var k = 0;
+    while k < devtool.entries(keys) && ok {
+        let key = devtool.entry(keys, k);
+        let node = node_at(src, tape, obj, key);
+        if node < 0 {
+            ok = false;
+        } else {
+            if k > 0 {
+                b = buffer.push(heap, b, byte_of(44));
+            }
+            let (kb, kc) = pyjson.put_text_as(heap, b, key, style % 2 == 1);
+            b = buffer.push(heap, kb, byte_of(58));
+            let (vb, vc) = pyjson.put_value(heap, b, src, tape, node, 0 - 1, style);
+            b = vb;
+            ok = kc == 0 && vc == 0;
+        }
+        k = k + 1;
+    }
+    return (buffer.push(heap, b, byte_of(125)), ok);
+}
+
+// The scratch directory beneath `build/`.
+pub fn scratch_parent() -> [] &static [byte] {
+    return "build";
+}
+
+// Remove `build/<name>` and everything in it; 0 or an errno.
+pub fn remove_scratch[&h, &d, &n](heap: &!h Heap, root: &d Dir, name: &n [byte]) -> [heap, dir_read, dir_write] int {
+    var status = 0;
+    match dirs.enter(root, scratch_parent()) {
+        DirOpened::Ok(sub) => {
+            var held = sub;
+            borrow held as &s in {
+                status = devio.remove_tree(heap, s, name);
+            }
+            dir_close(held);
+        }
+        DirOpened::Failed(errno) => {
+            if errno != 2 {
+                status = errno;
+            }
+        }
+    }
+    return status;
+}
+
+// Make `path` (beneath the root) and open it.
+pub fn made[&d, &p](root: &d Dir, path: &p [byte]) -> [dir_read, dir_write] DirOpened {
+    let e = devio.make_dirs(root, path);
+    if e != 0 {
+        return DirOpened::Failed(e);
+    }
+    return dirs.enter(root, path);
+}
+
+// Does `text` hold `part`?
+pub fn holds[&t, &p](t: &t [byte], part: &p [byte]) -> [] bool {
+    return bytes.find(t, part) >= 0;
+}

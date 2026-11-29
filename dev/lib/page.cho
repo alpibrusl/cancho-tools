@@ -1,0 +1,141 @@
+edition 12;
+module dev.page;
+
+import std.buffer;
+import std.json;
+import dev.devtool;
+import dev.text;
+
+// `dev.page` -- the values of a parsed `introspect` document as `dev/site` writes them into a page: Python's
+// `str(v)`, escaped or not, `f"{n:,}"`, and the `table` of a tool's page.
+
+// Python's `str(v)` of node `i`, appended: a string decoded, an integer as written, `True`, `False`, `None` (and
+// the JSON text of anything else, which no page here writes).
+pub fn str_of[&h, &s, &t](heap: &!h Heap, out: buffer.Buffer, src: &s [byte], tape: &t [int], i: int) -> [heap] buffer.Buffer {
+    if i < 0 {
+        return out;
+    }
+    let k = json.kind(tape, i);
+    if k == json.kind_string() {
+        let v = devtool.text_of(heap, src, tape, i);
+        var b = out;
+        borrow v as &vb in {
+            b = buffer.append(heap, b, buffer.bytes(vb));
+        }
+        buffer.drop(heap, v);
+        return b;
+    }
+    if k == json.kind_true() {
+        return buffer.append(heap, out, "True");
+    }
+    if k == json.kind_false() {
+        return buffer.append(heap, out, "False");
+    }
+    if k == json.kind_null() {
+        return buffer.append(heap, out, "None");
+    }
+    return buffer.append(heap, out, src[tape[3 * i + 1]..tape[3 * i + 2]]);
+}
+
+// `html.escape(str(v), quote)` of node `i`, appended.
+pub fn esc_of[&h, &s, &t](heap: &!h Heap, out: buffer.Buffer, src: &s [byte], tape: &t [int], i: int, quote: bool) -> [heap] buffer.Buffer {
+    let v = str_of(heap, buffer.empty(heap, 64), src, tape, i);
+    var b = out;
+    borrow v as &vb in {
+        b = text.escape(heap, b, buffer.bytes(vb), quote);
+    }
+    buffer.drop(heap, v);
+    return b;
+}
+
+// The member `key` of the object at node `obj`: `html.escape(str(v), quote)`, appended.
+pub fn esc[&h, &s, &t, &k](heap: &!h Heap, out: buffer.Buffer, src: &s [byte], tape: &t [int], obj: int, key: &k [byte], quote: bool) -> [heap] buffer.Buffer {
+    return esc_of(heap, out, src, tape, json.get(src, tape, obj, key), quote);
+}
+
+// The member `key` of the object at node `obj`: `str(v)`, appended unescaped.
+pub fn raw[&h, &s, &t, &k](heap: &!h Heap, out: buffer.Buffer, src: &s [byte], tape: &t [int], obj: int, key: &k [byte]) -> [heap] buffer.Buffer {
+    return str_of(heap, out, src, tape, json.get(src, tape, obj, key));
+}
+
+// `code(v)`: `<code>` and `html.escape(str(v))`, appended.
+pub fn code_of[&h, &s, &t](heap: &!h Heap, out: buffer.Buffer, src: &s [byte], tape: &t [int], i: int) -> [heap] buffer.Buffer {
+    var b = buffer.append(heap, out, "<code>");
+    b = esc_of(heap, b, src, tape, i, true);
+    return buffer.append(heap, b, "</code>");
+}
+
+pub fn code[&h, &s, &t, &k](heap: &!h Heap, out: buffer.Buffer, src: &s [byte], tape: &t [int], obj: int, key: &k [byte]) -> [heap] buffer.Buffer {
+    return code_of(heap, out, src, tape, json.get(src, tape, obj, key));
+}
+
+// `code(x)` of a text.
+pub fn code_text[&h, &x](heap: &!h Heap, out: buffer.Buffer, x: &x [byte]) -> [heap] buffer.Buffer {
+    var b = buffer.append(heap, out, "<code>");
+    b = text.escape(heap, b, x, true);
+    return buffer.append(heap, b, "</code>");
+}
+
+// The integer `n` (not negative) with a comma between each three digits (`f"{n:,}"`), appended.
+pub fn commas[&h](heap: &!h Heap, out: buffer.Buffer, n: int) -> [heap] buffer.Buffer {
+    if n < 1000 {
+        return buffer.push_nat(heap, out, n);
+    }
+    var b = commas(heap, out, n / 1000);
+    b = buffer.push(heap, b, byte_of(44));
+    let r = n % 1000;
+    if r < 100 {
+        b = buffer.push(heap, b, byte_of(48));
+    }
+    if r < 10 {
+        b = buffer.push(heap, b, byte_of(48));
+    }
+    return buffer.push_nat(heap, b, r);
+}
+
+// Is `n` in the `,`-joined digits `numeric` (the columns of a table that are numbers)?
+pub fn numeric_at[&n](numeric: &n [byte], c: int) -> [] bool {
+    var k = 0;
+    while k < len(numeric) {
+        if int_of(numeric[k]) - 48 == c {
+            return true;
+        }
+        k = k + 1;
+    }
+    return false;
+}
+
+// `table`'s head: `<div class="table-wrap"><table><thead><tr>`, the `|`-ended `head` cells and `</tr></thead><tbody>`.
+pub fn table_head[&h, &x, &n](heap: &!h Heap, out: buffer.Buffer, head: &x [byte], numeric: &n [byte]) -> [heap] buffer.Buffer {
+    var b = buffer.append(heap, out, "<div class=\"table-wrap\"><table><thead><tr>");
+    var c = 0;
+    var start = 0;
+    var k = 0;
+    while k < len(head) {
+        if int_of(head[k]) == 124 {
+            b = buffer.append(heap, b, "<th");
+            if numeric_at(numeric, c) {
+                b = buffer.append(heap, b, " class=num");
+            }
+            b = buffer.push(heap, b, byte_of(62));
+            b = buffer.append(heap, b, head[start..k]);
+            b = buffer.append(heap, b, "</th>");
+            c = c + 1;
+            start = k + 1;
+        }
+        k = k + 1;
+    }
+    return buffer.append(heap, b, "</tr></thead><tbody>");
+}
+
+// One `<td>` of column `c`'s opening tag.
+pub fn td[&h, &n](heap: &!h Heap, out: buffer.Buffer, numeric: &n [byte], c: int) -> [heap] buffer.Buffer {
+    if numeric_at(numeric, c) {
+        return buffer.append(heap, out, "<td class=num>");
+    }
+    return buffer.append(heap, out, "<td>");
+}
+
+pub fn table_end[&h](heap: &!h Heap, out: buffer.Buffer) -> [heap] buffer.Buffer {
+    return buffer.append(heap, out, "</tbody></table></div>");
+}

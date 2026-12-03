@@ -31,7 +31,7 @@ edition 7;
 //   (`precondition.hash-mismatch`), and makes a retry safe: when the source is
 //   gone and the destination holds exactly that content, the move had landed,
 //   and the answer is `changed: false`, exit 0.
-// * **Locked, atomic.** Both names are locked (`<name>.lexsys-lock`, as
+// * **Locked, atomic.** Both names are locked (`<name>.cancho-lock`, as
 //   `write`'s) from before the look until after the rename; the rename is one
 //   `renameat2`/`renameatx_np` that refuses an existing name. `--dry-run` takes no lock and makes no mutating call.
 // * **No link is followed.** The directory holding the file is opened
@@ -110,7 +110,7 @@ fn kind_name(found: int) -> [] &static [byte] {
 // A name that is not one component of the same directory, or that would be
 // taken for a lock sidecar.
 fn bad_name[&n](name: &n [byte]) -> [] bool {
-    // The longest a name can be and still have its `.lexsys-lock` sidecar (12 bytes) inside
+    // The longest a name can be and still have its `.cancho-lock` sidecar (12 bytes) inside
     // the filesystem's 255: a longer one cannot be locked, so it is refused up front.
     if len(name) == 0 || len(name) > 243 {
         return true;
@@ -121,7 +121,7 @@ fn bad_name[&n](name: &n [byte]) -> [] bool {
     if bytes.count_byte(name, '/') > 0 {
         return true;
     }
-    if len(name) >= 12 && bytes.equal(name[len(name) - 12..len(name)], ".lexsys-lock") {
+    if len(name) >= 12 && bytes.equal(name[len(name) - 12..len(name)], ".cancho-lock") {
         return true;
     }
     return false;
@@ -376,7 +376,7 @@ fn apply[&h, &g, &p, &f, &s, &t, &q, &z](heap: &!h Heap, args: &g Args, parsed: 
 
 // The source's own name is too long for its sidecar: a limit of the lock, said as one. The kernel's answer is
 // `ENAMETOOLONG` (36), but cancho's `dir_open_append` refuses a name over 255 bytes itself, with `EINVAL` (22);
-// the name here is the tool's own (`<name>.lexsys-lock`), so neither can mean anything else.
+// the name here is the tool's own (`<name>.cancho-lock`), so neither can mean anything else.
 fn name_too_long[&h, &q](heap: &!h Heap, e: fail.Errors, shown_path: &q [byte]) -> [heap] fail.Errors {
     return fail.simple(heap, e, "path.too-long", "the name is too long to lock: this tool moves names of up to 243 bytes", "rename it with a shell, or give it a shorter name first", "path", shown_path);
 }

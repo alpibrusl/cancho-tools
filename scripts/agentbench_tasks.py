@@ -89,7 +89,7 @@ def snapshot(ws):
 # sidecar is deliberate (docs/history.md: removing a lock another process may be
 # about to take is how lock files race), so it does not decide a pass; it is counted
 # as litter, for every arm, and reported (docs/agent-bench.md §5).
-LITTER = (".lexsys-lock", ".tmp", ".bak", ".orig", "~")
+LITTER = (".cancho-lock", ".tmp", ".bak", ".orig", "~")
 
 
 def is_litter(rel):

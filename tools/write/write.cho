@@ -19,7 +19,7 @@ edition 6;
 //   so a retried write that had in fact landed is not reported as a
 //   conflict.
 // * **Atomic and locked.** A sibling temporary is written, synced and
-//   renamed over the destination while a `flock` on `<path>.lexsys-lock`
+//   renamed over the destination while a `flock` on `<path>.cancho-lock`
 //   is held from before the check until after the rename
 //   (`toolbox.atomic`).
 // * **`--create` never replaces, by the kernel.** Its last step is

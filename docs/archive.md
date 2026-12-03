@@ -211,7 +211,7 @@ not built: `--max-bytes` is a memory ceiling the caller should choose, not a num
   and that gate is not wired for this tool, so it is not claimed rather than claimed on a different evidence.
 * **Reversibility:** `irreversible-bounded`, `write`'s class: it adds files, never changes or removes one, and an
   extract is undone by `move --remove` on each reported path (every `file` record carries the hash `move --remove` needs).
-* **Temporaries:** `.<name>.<hash>.lexsys-tmp` beside the target, as `write`'s. Unlike `write`, `archive` takes no lock
+* **Temporaries:** `.<name>.<hash>.cancho-tmp` beside the target, as `write`'s. Unlike `write`, `archive` takes no lock
   sidecar (an extract of ten thousand files would leave ten thousand), and it does not remove a temporary it finds: that
   may be another extract's, so it is `conflict.locked`, and a stale one after a crash is a person's to clear.
 

@@ -198,7 +198,7 @@ def fixtures(fx):
     add("write", "conflict.exists", ["--create", "--stdin", "plain.txt"])
 
     def hold_lock():
-        f = open(fx.root / "plain.txt.lexsys-lock", "a")
+        f = open(fx.root / "plain.txt.cancho-lock", "a")
         fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
         fx.held = f
 

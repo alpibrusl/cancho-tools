@@ -79,12 +79,12 @@ second asker. For `run` that bar is still the open one (§3, question 1).
   process can still move or delete the *source* between the look and the rename (the rename then
   fails `io.not-found` and nothing is replaced), and `--if-sha256` replacing an existing file is
   still the plain `renameat` under an advisory lock, by design.
-* **A name has to leave room for its lock.** The sidecar `<name>.lexsys-lock` is 12
+* **A name has to leave room for its lock.** The sidecar `<name>.cancho-lock` is 12
   bytes longer than the name, so a name over 243 bytes cannot be locked; cancho's
   `dir_open_append` answers `EINVAL` for it, not the kernel's `ENAMETOOLONG`. `move`
   refuses such a name with a rule (`path.bad-name`, or `path.too-long` for the source);
-  `write` has the same limit and a generic failure for it. (The suffix on disk is still
-  `lexsys-`, not `cancho-`: see §8, item 3.)
+  `write` has the same limit and a generic failure for it. (The suffix was `.lexsys-lock`
+  until 2026-12-03, the same length: see §8, item 3.)
 * **`narrow` takes a literal** (cancho `docs/processes.md` §7.1, measured): the
   directory `run` may start programs from is a source literal, baked at build as
   the MCP server's is (`scripts/mcp.py build --bin`). Still true; cancho `processes.md` §9
@@ -332,7 +332,7 @@ move [--root DIR]  --if-sha256 HEX  [--dry-run] --remove PATH         # tombston
   person clears them.
 * **Mechanics** are `write`'s: every path opens beneath `--root` following no link
   (`toolbox.place`), the work is done by handle (`dir_rename_new`, `dir_remove`), under
-  the `<path>.lexsys-lock` sidecar, and `--dry-run` reports what would happen with
+  the `<path>.cancho-lock` sidecar, and `--dry-run` reports what would happen with
   exit 9 and changes nothing.
 * **Authority** is `write`'s: `dir_read`, `dir_write`, `fs_read("")`, `heap`, the
   console and `args`; no `fs_write`, no network, no clock (`tools.toml` `[move]`).
@@ -476,15 +476,14 @@ In this order of value to cost, the first being the only new tool:
    argv builder, the capture and the refusals) and the rest is the tool table. Two copies are two places to fix a defect. Options to settle: publish the generic
    part in the `contract/` package (the cost of §5.1: one module, one dependency line), or as a
    package of its own. Not measured here beyond that figure; the split needs a pass over both files.
-3. **Rename the on-disk `.lexsys-lock` / `.lexsys-tmp` suffixes to `.cancho-lock` / `.cancho-tmp`.**
-   cancho-tools#30 renamed the repository's text but left the sidecar and temporary suffixes (`contract/atomic.cho`,
-   `tools/move/move.cho`, tests, scripts) as they were, which is why this document says `.lexsys-lock`.
-   **This is a behaviour change, not a rename of words:** a lock file created by the old binary and one created
-   by the new are different names, so during a mixed deployment two processes (one old, one new) hold
-   different locks on one file and the guarantee "of two racing writers exactly one wins" is not kept
-   across them; leftover `.lexsys-tmp` files are not recognised as stale by the new binary; the name limit
-   moves with the suffix length (12 bytes today: `.lexsys-lock` and `.cancho-lock` are both 12, so the 243-byte
-   limit is unchanged). Needs its own PR with a gate for the mixed case, and a note in `docs/reference.md`.
+3. **Done (2026-12-03): the on-disk suffixes are `.cancho-lock` / `.cancho-tmp`.** They were `.lexsys-lock` /
+   `.lexsys-tmp`, the last of the project's old name that the binaries wrote (cancho-tools#30 renamed the
+   repository's text and left them). **It is a behaviour change, not a rename of words,** and it has no bridge:
+   a binary built before it and one built after hold different locks on one file, so the guarantee "of two
+   racing writers exactly one wins" is not kept between them, and a temporary an old binary left is not the
+   name a new one looks for. Every binary that writes one tree is replaced together (`docs/reference.md`,
+   under `write`). The name limit did not move: both suffixes are 12 bytes, so it is 243. Sidecars with the
+   old name that are still on a disk are plain empty files and can be removed once no old binary runs.
 4. **The contract improvements found by building `table`** (from cancho-table's skill and adversarial work, #6 and #24, and its `docs/backlog.md`; each is a change to `contract/`, so the package is regenerated and the
    consumers' pins move):
    * `describe.Tool` forms and examples as data, not literals: `usage` is a literal that cannot be generated
@@ -518,9 +517,7 @@ The draft (PR #23, branch `next-tools-design`) said, and this version changes:
 * The spike's "pinned compiler `fe32ac2` has the bug": the pin moved (cancho-tools#26).
 * The rename conventions (lex-sys/lexsys to cancho, `.ls` to `.cho`, `lexsys-tools` to `cancho-tools`,
   `lexsys-table` to `cancho-table`, `LEX_SYS` to `CANCHO`), after cancho#347's `scripts/rename_to_cancho.py`,
-  with one exception on purpose: the on-disk suffixes `.lexsys-lock` / `.lexsys-tmp` are what the binaries
-  write today, so they stay in this document (§8, item 3). A mechanical rename of the text would have
-  made the document claim a behaviour the code does not have.
+  and, since 2026-12-03, the on-disk suffixes too (§8, item 3).
 
 ## 10. Loops and conditions: what the tools already do, and what would be added
 

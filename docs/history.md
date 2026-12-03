@@ -181,7 +181,7 @@ Startup: 1.76 ms against 1.70 ms for `/usr/bin/true` (300 spawns each).
   that exists is `conflict.locked`. With the lock held no live writer can own
   it, and refusing forever would need a delete no tool has; `write` removes
   it and goes on (`test_a_stale_temporary_does_not_block_forever`).
-* **The lock sidecar stays.** `<path>.lexsys-lock` is left in place: removing
+* **The lock sidecar stays.** `<path>.cancho-lock` is left in place: removing
   a lock file another process may be about to lock is how lock files race.
 * **`limit.line-too-long` is one error per file**, naming the longest line, so
   its repair (raise `--max-line-bytes` to that length) clears it. The first

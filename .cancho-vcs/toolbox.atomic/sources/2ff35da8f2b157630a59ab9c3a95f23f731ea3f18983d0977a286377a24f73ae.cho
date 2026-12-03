@@ -16,7 +16,7 @@ module toolbox.atomic;
 // destination and the content's hash, so two runs of one write collide on
 // one name rather than litter.
 //
-// The lock is `flock` on a sidecar, `<path>.lexsys-lock`, held from before
+// The lock is `flock` on a sidecar, `<path>.cancho-lock`, held from before
 // the precondition is checked until after the rename, because a bare
 // check-then-rename has a window in which two writers both pass. It is
 // advisory (cancho `docs/file-writes.md` §7): it defends against two
@@ -128,15 +128,15 @@ pub fn sha256_hex[&h, &d](heap: &!h Heap, data: &d [byte]) -> [heap] buffer.Buff
     return hex;
 }
 
-// `<name>.lexsys-lock`.
+// `<name>.cancho-lock`.
 pub fn lock_path[&h, &p](heap: &!h Heap, path: &p [byte]) -> [heap] buffer.Buffer {
     var b = buffer.empty(heap, len(path) + 13);
     b = buffer.append(heap, b, path);
-    return buffer.append(heap, b, ".lexsys-lock");
+    return buffer.append(heap, b, ".cancho-lock");
 }
 
-// The temporary for `path` and a content hash: `<dir>/.<name>.<hash16>.lexsys-tmp`.
-// A writer passes the leaf, so it is `.<name>.<hash16>.lexsys-tmp`.
+// The temporary for `path` and a content hash: `<dir>/.<name>.<hash16>.cancho-tmp`.
+// A writer passes the leaf, so it is `.<name>.<hash16>.cancho-tmp`.
 pub fn temp_path[&h, &p, &x](heap: &!h Heap, path: &p [byte], hex: &x [byte]) -> [heap] buffer.Buffer {
     var cut = len(path);
     while cut > 0 && int_of(path[cut - 1]) != '/' {
@@ -148,7 +148,7 @@ pub fn temp_path[&h, &p, &x](heap: &!h Heap, path: &p [byte], hex: &x [byte]) ->
     b = buffer.append(heap, b, path[cut..len(path)]);
     b = buffer.push(heap, b, byte_of('.'));
     b = buffer.append(heap, b, hex[0..16]);
-    return buffer.append(heap, b, ".lexsys-tmp");
+    return buffer.append(heap, b, ".cancho-tmp");
 }
 
 // Write all of `data` to `file`, one `write(2)` at a time; an errno or 0.
@@ -352,7 +352,7 @@ pub fn hash_file[&h](heap: &!h Heap, opened: Opened) -> [heap, file_read] (buffe
     return (hex, errno, size);
 }
 
-// Open `<name>.lexsys-lock` beneath `dir` and take its lock. `Opened::Ok` holds the
+// Open `<name>.cancho-lock` beneath `dir` and take its lock. `Opened::Ok` holds the
 // lock until the file is closed; `Opened::Failed` carries the errno of
 // the open or of the lock (`would_block` for another holder).
 // End an `Opened` that is not wanted.

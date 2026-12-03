@@ -30,7 +30,7 @@ MUTANTS = [
     # Skipping a lock and carrying on (a lock on an unrelated name), not failing it: the race gates must see the difference.
     ("the destination is not locked", "                match atomic.acquire(heap, dir, newname) {", "                match atomic.acquire(heap, dir, \"lock-elsewhere\") {"),
     ("a '/' is allowed in a new name", "    if bytes.count_byte(name, '/') > 0 {\n        return true;\n    }", "    if false && bytes.count_byte(name, '/') > 0 {\n        return true;\n    }"),
-    ("a lock sidecar's name is allowed", "    if len(name) >= 12 && bytes.equal(name[len(name) - 12..len(name)], \".lexsys-lock\") {", "    if false && len(name) >= 12 && bytes.equal(name[len(name) - 12..len(name)], \".lexsys-lock\") {"),
+    ("a lock sidecar's name is allowed", "    if len(name) >= 12 && bytes.equal(name[len(name) - 12..len(name)], \".cancho-lock\") {", "    if false && len(name) >= 12 && bytes.equal(name[len(name) - 12..len(name)], \".cancho-lock\") {"),
     ("an over-long name is allowed", "if len(name) == 0 || len(name) > 243 {", "if len(name) == 0 || len(name) > 255 {"),
     ("the source is not locked", "    match atomic.acquire(heap, dir, name) {\n        Opened::Failed(reason) => {\n            if atomic.would_block(reason) {\n                e = conflict_locked(heap, e, from_shown);", "    match atomic.acquire(heap, dir, \"lock-elsewhere-too\") {\n        Opened::Failed(reason) => {\n            if atomic.would_block(reason) {\n                e = conflict_locked(heap, e, from_shown);"),
     ("anything can be given a hash", "    } else if guarded && src_kind != dirs.kind_file() {", "    } else if guarded && src_kind == 99 {"),

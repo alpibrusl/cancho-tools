@@ -573,7 +573,7 @@ fn place_file[&f, &p, &t, &d](dir: &f Dir, name: &p [byte], temp: &t [byte], dat
 // A failure of `place_file` as a rule.
 fn placing_error[&h, &p](heap: &!h Heap, e: fail.Errors, errno: int, step: int, shown: &p [byte]) -> [heap] fail.Errors {
     if step == 1 && errno == 17 {
-        return fail.simple(heap, e, "conflict.locked", "a temporary file of this write is already there: another writer is at work, or an earlier one died", "wait and retry; if it persists, the stale file is the one named .<name>.<hash>.lexsys-tmp beside the target", "path", shown);
+        return fail.simple(heap, e, "conflict.locked", "a temporary file of this write is already there: another writer is at work, or an earlier one died", "wait and retry; if it persists, the stale file is the one named .<name>.<hash>.cancho-tmp beside the target", "path", shown);
     }
     if step == 4 && errno == 17 {
         return fail.simple(heap, e, "conflict.exists", "the file exists already; archive never replaces a file", "move it aside with `move`, or write elsewhere", "path", shown);

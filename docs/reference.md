@@ -322,6 +322,8 @@ $ printf 'hello again\n' | write --root . --if-sha256 5891b5b5…be03 --stdin NO
   `--if-sha256` replaces an existing file, which is its job, and the lock is advisory, so a writer that takes no
   lock can still change that file between the look and the rename; no POSIX call makes a content compare-and-swap.
 * **Locked.** A lock is held from the check to the rename, so of two writers racing with the same `--if-sha256`, exactly one wins.
+  The lock is a sidecar beside the file, `<name>.cancho-lock`, which stays. It had another suffix before 2026-12-03, and a
+  binary built before that date takes a different lock: replace every binary that writes one tree together.
 * **Dry run.** `--dry-run` reports what would happen and exits 9 without changing anything.
 * **A diff.** The answer, and a dry run's `planned_actions`, carry `diff`: the lines that change (see `replace` below).
 
@@ -376,7 +378,7 @@ one directory's). `--if-sha256` says the file is what you read
 source is gone and the destination holds exactly that content, the move had
 landed, and the answer is `changed: false`. A directory or a link is renamed
 as itself and never followed; a link in a directory of the path is
-`path.symlink`. Both names are locked (the `.lexsys-lock` sidecar `write`
+`path.symlink`. Both names are locked (the `.cancho-lock` sidecar `write`
 uses), the rename is one `renameat2` (`RENAME_NOREPLACE`; on macOS `renameatx_np`
 with `RENAME_EXCL`) that the kernel refuses when the name is taken, and `--dry-run`
 makes no mutating call.

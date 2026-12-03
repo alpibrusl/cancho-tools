@@ -120,14 +120,14 @@ class Apply(unittest.TestCase):
     def test_no_temporary_is_left_behind(self):
         self.run_tool("write", ["--create", "--stdin", "fresh.txt"], b"x")
         self.run_tool("write", ["--create", "--stdin", "plain.txt"], b"x")
-        left = [p for p in os.listdir(self.fx.root) if p.endswith(".lexsys-tmp")]
+        left = [p for p in os.listdir(self.fx.root) if p.endswith(".cancho-tmp")]
         self.assertEqual(left, [])
 
     def test_a_stale_temporary_does_not_block_forever(self):
         import json
         content = b"hello\n"
         h = sha256(content)
-        stale = self.fx.root / (".fresh.txt.%s.lexsys-tmp" % h[:16])
+        stale = self.fx.root / (".fresh.txt.%s.cancho-tmp" % h[:16])
         stale.write_bytes(b"half a write")
         r = self.run_tool("write", ["--create", "--stdin", "fresh.txt"], content)
         self.assertEqual(r.returncode, 0, r.stdout)

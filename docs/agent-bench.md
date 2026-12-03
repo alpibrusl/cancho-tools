@@ -10,9 +10,9 @@
 > to cancho, `.ls` to `.cho`, `lexsys-tools` to `cancho-tools`) as
 > [cancho-tools#21](https://github.com/alpibrusl/cancho-tools/pull/21), and are
 > ported here onto the renamed `main`. Only names changed; no measured result was
-> edited. The writers' lock sidecar is still called `<file>.lexsys-lock` in the
-> current tools (it is a file name the tools create, not a project name), so §5 and §9
-> keep it. The harness drives eight of the nine tools (`move` came later).
+> edited. The writers' lock sidecar was called `<file>.lexsys-lock` when the runs were
+> made and is `<file>.cancho-lock` since 2026-12-03 (docs/next-tools.md §8, item 3); §5 and §9
+> name it as it is now. The harness drives eight of the nine tools (`move` came later).
 
 The README claims what the gates measure and says plainly what it does not
 claim: that an agent does better with these tools than with `grep`, `sed`
@@ -102,7 +102,7 @@ For each run, one JSON line: agent, model, arm, task, repeat, pass or fail
 and why, the answer, the turns, tokens in and out (and the first call's input
 tokens), cost where the agent reports one, the calls by tool name, how many
 calls failed, **how many files it left behind that nobody asked for**
-("litter": the writers' lock sidecar `<file>.lexsys-lock`, which is deliberate
+("litter": the writers' lock sidecar `<file>.cancho-lock`, which is deliberate
 and which the checkers ignore, and any `.tmp`, `.bak`, `.orig` or `~` file),
 seconds, and a path to the raw transcript. Results append, a
 run already recorded is skipped, so an interrupted benchmark resumes.
@@ -159,7 +159,7 @@ reported per agent in §10; the local model costs time and nothing else.
 ## 9. What building it found
 
 * **The writers leave a file behind.** `write` and `replace` keep
-  `<path>.lexsys-lock` after every edit (`docs/history.md`: removing a lock another
+  `<path>.cancho-lock` after every edit (`docs/history.md`: removing a lock another
   process may be about to take is how lock files race). Checking that "nothing
   else changed" turned this up before any model ran. It is deliberate, so it
   does not decide a pass, and it is counted as litter in every arm, because a

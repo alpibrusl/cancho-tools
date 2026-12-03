@@ -13,7 +13,7 @@ with `open(O_CREAT|O_EXCL)` and no lock. `natural`: the creator arrives at a ran
 (default 6) after the writer is launched, which spans the writer's whole look-to-rename interval (it
 fsyncs its temporary in between). `delayed`: the writer's rename is delayed 30 ms under `strace` and the creator
 arrives at 25 ms. A trial is LOST when the creator's file was made and `write` then reported success with
-`dest` holding the writer's bytes. A stray temporary (`.dest.*.lexsys-tmp`) is counted as LEFTOVER.
+`dest` holding the writer's bytes. A stray temporary (`.dest.*.cancho-tmp`) is counted as LEFTOVER.
 The answer is counts, not an assertion.
 """
 import argparse
@@ -40,7 +40,7 @@ def main():
     try:
         for _ in range(a.trials):
             for n in os.listdir(work):
-                if not n.endswith(".lexsys-lock"):
+                if not n.endswith(".cancho-lock"):
                     os.unlink(work / n)
             cmd = [write, "--root", str(work), "--create", "--stdin", "dest"]
             if a.mode == "delayed":
@@ -64,7 +64,7 @@ def main():
                 pass
             p.communicate()
             content = (work / "dest").read_bytes() if (work / "dest").exists() else b""
-            if any(n.endswith(".lexsys-tmp") for n in os.listdir(work)):
+            if any(n.endswith(".cancho-tmp") for n in os.listdir(work)):
                 counts["LEFTOVER"] += 1
             if made and p.returncode == 0 and content == b"writer\n":
                 counts["LOST"] += 1

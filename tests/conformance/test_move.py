@@ -40,7 +40,7 @@ def run_move(fx, *args):
 
 def names(root):
     """What is in `root`, without the writers' lock sidecars."""
-    return sorted(n for n in os.listdir(root) if not n.endswith(".lexsys-lock"))
+    return sorted(n for n in os.listdir(root) if not n.endswith(".cancho-lock"))
 
 
 class Differential(unittest.TestCase):
@@ -68,7 +68,7 @@ class Differential(unittest.TestCase):
                         b.cleanup()
 
     def test_a_name_too_long_to_lock_is_a_refusal_not_a_failure(self):
-        # The sidecar `<name>.lexsys-lock` must fit the filesystem's 255 bytes (`write` has the limit
+        # The sidecar `<name>.cancho-lock` must fit the filesystem's 255 bytes (`write` has the limit
         # too): a 244-byte name is refused with a rule, in both positions, and nothing moves.
         fx = Fixture()
         try:
@@ -173,14 +173,14 @@ class Apply(unittest.TestCase):
         code, doc = run_move(self.fx, "--if-sha256", "0" * 64, "plain.txt", "moved.txt")
         self.assertEqual((code, doc["error"]["rule"]), (5, "precondition.hash-mismatch"))
         self.assertEqual(doc["error"]["detail"]["actual_sha256"], sha256((self.fx.root / "plain.txt").read_bytes()))
-        self.assertEqual({k: v for k, v in tree(self.fx.dir).items() if not k.endswith(".lexsys-lock")},
-                         {k: v for k, v in state.items() if not k.endswith(".lexsys-lock")})
+        self.assertEqual({k: v for k, v in tree(self.fx.dir).items() if not k.endswith(".cancho-lock")},
+                         {k: v for k, v in state.items() if not k.endswith(".cancho-lock")})
 
     def test_a_lock_held_on_either_name_refuses_the_move(self):
         # Deterministic where the races below are not: a race window of a few microseconds is too
         # small to see a missing destination lock reliably, but a held lock is seen at once.
         for held in ("plain.txt", "moved.txt"):
-            lock = open(self.fx.root / (held + ".lexsys-lock"), "a")
+            lock = open(self.fx.root / (held + ".cancho-lock"), "a")
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             try:
                 before = {n: (self.fx.root / n).read_bytes() for n in ("plain.txt", "crlf.txt")}
@@ -502,7 +502,7 @@ class Confinement(unittest.TestCase):
         self.assertEqual(sorted(os.listdir(outside)), before)
 
     def test_a_name_that_leaves_the_directory_is_refused(self):
-        for bad in ["../x", "a/b", "/abs", "..", ".", "", "x.lexsys-lock"]:
+        for bad in ["../x", "a/b", "/abs", "..", ".", "", "x.cancho-lock"]:
             code, doc = run_move(self.fx, "plain.txt", bad)
             self.assertEqual((code, doc["error"]["rule"]), (2, "path.bad-name"), repr(bad))
         self.assertTrue((self.fx.root / "plain.txt").exists())

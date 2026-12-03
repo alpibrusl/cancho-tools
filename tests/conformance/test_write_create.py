@@ -31,7 +31,7 @@ def run_write(fx, args, stdin=b"writer\n"):
 
 
 def temporaries(fx):
-    return [n for n in os.listdir(fx.root) if n.endswith(".lexsys-tmp")]
+    return [n for n in os.listdir(fx.root) if n.endswith(".cancho-tmp")]
 
 
 @unittest.skipUnless(STRACE, "the delayed-rename and injected-errno checks need strace")
@@ -53,7 +53,7 @@ class Unlocked(unittest.TestCase):
 
     def race(self, fx, creator_bytes):
         for n in os.listdir(fx.root):
-            if n == "dest" or n.endswith(".lexsys-tmp"):
+            if n == "dest" or n.endswith(".cancho-tmp"):
                 os.unlink(fx.root / n)
         p = self.under_strace(fx, "renameat,renameat2:delay_enter=30ms", ["--create", "--stdin", "dest"])
         time.sleep(0.025)

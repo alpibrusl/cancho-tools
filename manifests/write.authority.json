@@ -156,6 +156,7 @@
     "is_valid",
     "is_ws",
     "item",
+    "kind_directory",
     "kind_of",
     "lead_bits",
     "leaf",
@@ -167,6 +168,7 @@
     "mask32",
     "max_depth",
     "message_of",
+    "mode_directory",
     "name_of",
     "nearest",
     "ok",
@@ -205,5 +207,5 @@
     "width_of",
     "would_block"
   ],
-  "functions": 257
+  "functions": 261
 }

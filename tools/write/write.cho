@@ -3,7 +3,7 @@ edition 6;
 // `write` -- replace a file's content atomically, and only when the caller
 // has said what it believes is there.
 //
-//     write [--root DIR] (--create | --if-sha256 HEX) [--content-sha256 HEX]
+//     write [--root DIR] (--create [--parents] | --if-sha256 HEX) [--content-sha256 HEX]
 //           [--dry-run] [--max-bytes N] [--max-diff-lines N]
 //           (--stdin | --content-file PATH) [--format json|text] PATH
 //
@@ -44,6 +44,16 @@ edition 6;
 //   compute it, up to `--max-bytes`; past that it is hashed as a stream as
 //   before and `diff` is null. `--max-diff-lines` bounds the lines shown.
 //
+// * **`--parents`**, with `--create` only: the directories between the root and
+//   the file that do not exist yet are made first, one `mkdirat` each beneath
+//   the directory above, following no link (as `archive` makes the ones its
+//   entries need); one that is there already is no error, and a file or a link
+//   where a directory is needed is `io.not-a-directory`. Without it a missing
+//   directory is `io.not-found`, with a repair that names the flag: opt-in, so
+//   that a mistyped path still refuses. A directory made is not unmade when the
+//   write is then refused. `--dry-run` makes none and plans the `create`. The
+//   answer does not list them (`write.v1` is unchanged).
+//
 // No tool deletes (D15). The only removal here is of this tool's own
 // temporary, after a failed write.
 
@@ -60,13 +70,14 @@ import toolbox.out;
 import toolbox.path;
 import toolbox.place;
 import toolbox.text;
+import write.parents;
 
 fn flag_table() -> [] &static [byte] {
-    return "root||path|root||resolve PATH and --content-file relative to this directory and refuse paths outside it;create||bool|guard||the path must not exist yet (if it holds exactly the new content, nothing is written and changed is false);if-sha256||hex64|guard||the file's current content must hash to this SHA-256;content-sha256||hex64|none||the new content must hash to this SHA-256, checked before anything is written;dry-run||bool|guard||check everything and report planned_actions, exit 9, write nothing;stdin||bool|none||read the new content from standard input;content-file||path|path-read||read the new content from this file;max-bytes||nat|none|67108864|the largest new content accepted, and the largest old content diffed (ceiling 1073741824);max-diff-lines||nat|none|200|the most changed lines the diff shows (ceiling 100000);format||choice:json/text|none|json|json for a program, text for a person";
+    return "root||path|root||resolve PATH and --content-file relative to this directory and refuse paths outside it;create||bool|guard||the path must not exist yet (if it holds exactly the new content, nothing is written and changed is false);parents||bool|none||with --create, first make the directories between the root and the file that do not exist yet;if-sha256||hex64|guard||the file's current content must hash to this SHA-256;content-sha256||hex64|none||the new content must hash to this SHA-256, checked before anything is written;dry-run||bool|guard||check everything and report planned_actions, exit 9, write nothing;stdin||bool|none||read the new content from standard input;content-file||path|path-read||read the new content from this file;max-bytes||nat|none|67108864|the largest new content accepted, and the largest old content diffed (ceiling 1073741824);max-diff-lines||nat|none|200|the most changed lines the diff shows (ceiling 100000);format||choice:json/text|none|json|json for a program, text for a person";
 }
 
 fn tool() -> [] describe.Tool {
-    return describe.Tool { name: "write", version: "0.1.0", summary: "Replace a file atomically, only if it holds what the caller says it holds (--if-sha256) or does not exist (--create); idempotent, locked, with --dry-run.", usage: "write [--root DIR] (--create | --if-sha256 HEX) [--content-sha256 HEX] [--dry-run] [--max-bytes N] [--max-diff-lines N] (--stdin | --content-file PATH) [--format json|text] PATH", output: "document", schema: "write.v1", flags: flag_table(), operands: "PATH|path-write|1|1|the file to create or replace", rules: "args.unknown-flag;args.missing-value;args.bad-value;args.unexpected-value;args.duplicate-flag;args.conflict;args.required-flag;args.missing-operand;args.too-many-operands;path.empty;path.dotdot;path.absolute;path.outside-root;path.too-long;path.symlink;io.not-found;io.not-a-directory;io.is-a-directory;io.permission-denied;io.read-failed;io.write-failed;io.rename-unsupported;limit.input-too-large;precondition.required;precondition.hash-mismatch;precondition.content-mismatch;conflict.exists;conflict.locked", extra_rules: "", limits: "max-bytes|67108864|1073741824;max-diff-lines|200|100000", reversibility: "irreversible-bounded", stdin: "with --stdin", guarantees: "deterministic;idempotent;atomic;requires_precondition;dry_run" };
+    return describe.Tool { name: "write", version: "0.1.0", summary: "Replace a file atomically, only if it holds what the caller says it holds (--if-sha256) or does not exist (--create); idempotent, locked, with --dry-run.", usage: "write [--root DIR] (--create [--parents] | --if-sha256 HEX) [--content-sha256 HEX] [--dry-run] [--max-bytes N] [--max-diff-lines N] (--stdin | --content-file PATH) [--format json|text] PATH", output: "document", schema: "write.v1", flags: flag_table(), operands: "PATH|path-write|1|1|the file to create or replace", rules: "args.unknown-flag;args.missing-value;args.bad-value;args.unexpected-value;args.duplicate-flag;args.conflict;args.required-flag;args.missing-operand;args.too-many-operands;path.empty;path.dotdot;path.absolute;path.outside-root;path.too-long;path.symlink;io.not-found;io.not-a-directory;io.is-a-directory;io.permission-denied;io.read-failed;io.write-failed;io.rename-unsupported;limit.input-too-large;precondition.required;precondition.hash-mismatch;precondition.content-mismatch;conflict.exists;conflict.locked", extra_rules: "", limits: "max-bytes|67108864|1073741824;max-diff-lines|200|100000", reversibility: "irreversible-bounded", stdin: "with --stdin", guarantees: "deterministic;idempotent;atomic;requires_precondition;dry_run" };
 }
 
 fn built() -> [] describe.Built {
@@ -404,9 +415,40 @@ fn beneath[&h, &g, &p, &f, &r, &s, &c, &a](heap: &!h Heap, args: &g Args, parsed
         e = fail.io_error(heap, e, 21, false, shown);
         return (e, Outcome { changed: false, created: false, planned: false, bytes: len(content), diff_truncated: false }, buffer.empty(heap, 1), buffer.empty(heap, 1));
     }
+    let table = flag_table();
+    let making = cli.has(parsed, table, "parents") && cli.has(parsed, table, "create");
+    let dry = cli.has(parsed, table, "dry-run");
+    var base = shown;
+    if len(root) == 0 {
+        base = full;
+    }
+    if making && !dry {
+        let errno = parents.make(fs, root, base);
+        if errno != 0 {
+            e = fail.io_error(heap, e, errno, false, shown);
+            return (e, Outcome { changed: false, created: false, planned: false, bytes: len(content), diff_truncated: false }, buffer.empty(heap, 1), buffer.empty(heap, 1));
+        }
+    }
     match place.parent(fs, root, shown, full) {
         DirOpened::Failed(reason) => {
-            e = fail.io_error(heap, e, reason, false, shown);
+            if reason == 2 && making {
+                // A dry run of --create --parents beneath a directory that is not there yet: nothing is made, and the
+                // plan is the file's creation, with the whole content as what is added.
+                let (lines, truncated) = diff.hunks(heap, "", content, cli.nat(args, parsed, table, "max-diff-lines"));
+                return (e, Outcome { changed: false, created: true, planned: true, bytes: len(content), diff_truncated: truncated }, buffer.empty(heap, 1), lines);
+            }
+            if reason == 2 && cli.has(parsed, table, "create") {
+                var w = fail.open(heap, "io.not-found", "the directory that would hold the file does not exist", "add --parents to make it, or write beneath a directory that exists");
+                w = fail.no_repair(heap, w);
+                w = fail.detail_open(heap, w);
+                w = json.put_key(heap, w, "path");
+                w = text.put(heap, w, shown);
+                w = json.put_key(heap, w, "errno");
+                w = json.put_int(heap, w, 2);
+                e = fail.add(heap, e, w);
+            } else {
+                e = fail.io_error(heap, e, reason, false, shown);
+            }
             return (e, Outcome { changed: false, created: false, planned: false, bytes: len(content), diff_truncated: false }, buffer.empty(heap, 1), buffer.empty(heap, 1));
         }
         DirOpened::Ok(opened) => {
@@ -444,6 +486,9 @@ fn body[&h, &g, &p, &f, &i](heap: &!h Heap, args: &g Args, parsed: &p cli.Parsed
         w = json.put_key(heap, w, "flags");
         w = json.put_string(heap, w, "--create | --if-sha256");
         e = fail.add(heap, e, w);
+    }
+    if cli.has(parsed, table, "parents") && !creating {
+        e = flag_problem(heap, e, "args.conflict", "--parents is for --create: a file that must exist is not in a directory that does not", "give --create with --parents, or leave --parents out", "--parents");
     }
     let from_stdin = cli.has(parsed, table, "stdin");
     let from_file = cli.has(parsed, table, "content-file");

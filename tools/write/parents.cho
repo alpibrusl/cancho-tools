@@ -1,0 +1,69 @@
+edition 9;
+
+module write.parents;
+
+import std.dirs;
+import toolbox.place;
+
+// What `write --parents` makes: the directories above a file that are not there yet. Its own module because making a
+// directory beneath a `Dir` is a later edition's than the rest of `write` is written in.
+
+// The mode of a directory `--parents` makes: rwxr-xr-x before the umask.
+fn mode_directory() -> [] int {
+    return 493;
+}
+
+// Make the directory `rel` (`mkdir`, not `mkdir -p`: the directory above it is there): the errno, 0 when it is made
+// or was a directory already. A file or a link in its place is `ENOTDIR`.
+fn make_directory[&f, &r, &p](fs: &f Fs(""), root: &r [byte], rel: &p [byte]) -> [fs_read(""), dir_read, dir_write] int {
+    match place.parent(fs, root, rel, rel) {
+        DirOpened::Failed(reason) => {
+            return reason;
+        }
+        DirOpened::Ok(opened) => {
+            var dir = opened;
+            var errno = 0;
+            borrow dir as &d in {
+                match dir_mkdir(d, place.leaf(rel), mode_directory()) {
+                    Done::Ok(n) => {
+                    }
+                    Done::Failed(reason) => {
+                        errno = reason;
+                        if reason == 17 {
+                            errno = 20;
+                            match dir_stat(d, place.leaf(rel)) {
+                                DirStat::Ok(kind, size, mtime) => {
+                                    if kind == dirs.kind_directory() {
+                                        errno = 0;
+                                    }
+                                }
+                                DirStat::Failed(other) => {
+                                    errno = other;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            dir_close(dir);
+            return errno;
+        }
+    }
+}
+
+// `--parents`: every directory above the file, from the top down, so that each is made beneath one that is there.
+// `base` is the path as `place.parent` takes it: relative to the root with one, whole without. The errno of the
+// first that could not be made, or 0.
+pub fn make[&f, &r, &p](fs: &f Fs(""), root: &r [byte], base: &p [byte]) -> [fs_read(""), dir_read, dir_write] int {
+    var k = 1;
+    while k < len(base) {
+        if int_of(base[k]) == '/' {
+            let errno = make_directory(fs, root, base[0..k]);
+            if errno != 0 {
+                return errno;
+            }
+        }
+        k = k + 1;
+    }
+    return 0;
+}

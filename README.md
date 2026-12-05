@@ -202,6 +202,7 @@ What "designed for agents" means here, what a test checks on every binary, and w
 * **No delete.** No tool removes a file. `move --remove --if-sha256 HEX` renames it to a tombstone in the same directory, and `move NAME.removed-… NAME` undoes it.
 * **No regular expressions, no diff tool, no network fetch (and no `curl` or `ssh`: a network tier would be a separate project with its own authority ceiling, [docs/archive.md](docs/archive.md) section 9).** `seek` is literal text; `jsonq` takes pointers, not `jq` filters.
 * **Same-directory renames only.** `move` takes a new name, not a new directory.
+* **One way to make a directory, and it is `write`'s.** `write --create --parents` makes the directories above the file it creates; without `--parents` a missing directory is a refusal that names the flag. No tool makes an empty directory.
 * **`seek` takes named files,** not a directory: `list` then `seek` is the pattern for now.
 * **No process spawning, no network, no clock** in any tool but one: `run`, which is opt-in, holds `exec` for its programs directory and a `clock` for its deadline, and says it is `irreversible-consequential`. No other tool's authority holds them (`tools.toml`).
 * **`archive` holds the archive in memory,** up to `--max-bytes`, so its memory is that bound and not a constant. `extract` makes the directories an entry needs beneath `--into`, never `--into` itself ([docs/archive.md](docs/archive.md) section 13). It does not write bzip2 or xz.

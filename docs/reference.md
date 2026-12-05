@@ -293,6 +293,11 @@ Memory stays flat at any file size. `--algo sha512` selects SHA-512, and
 (the file must not exist) or `--if-sha256 HEX` (its content must hash to
 HEX). The new content comes from `--stdin` or `--content-file`.
 
+A file under a directory that does not exist yet is refused (`io.not-found`, with a hint that names the
+flag) unless `--create` comes with `--parents`: then the directories between the root and the file are made
+first, each beneath the one above and following no link. A `--dry-run` makes none. The answer does not
+list them.
+
 ```console
 $ printf 'hello\n' | write --root . --create --stdin NOTES.md
 {"ok":true,"command":"write","schema":"write.v1","data":{"path":"NOTES.md","changed":true,"created":true,"bytes":6,

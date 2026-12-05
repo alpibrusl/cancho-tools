@@ -184,7 +184,8 @@ pub fn bake[&h, &x, &c, &d, &i, &p, &s, &t, &n, &v, &sd, &sp, &o, &f](heap: &!h 
                 borrow text as &tb in {
                     buffer.drop(heap, rewritten);
                     if mode == mode_variant() {
-                        let (r, why) = variant_text(heap, buffer.bytes(tb), value, bytes.equal(parent, tool) && bytes.equal(grand, "tools"));
+                        // The tool's main source is `tools/<tool>/<tool>.cho`: a tool's other modules (`write`'s `parents.cho`) have no `--root` to fix.
+                        let (r, why) = variant_text(heap, buffer.bytes(tb), value, bytes.equal(parent, tool) && bytes.equal(grand, "tools") && len(name) == len(tool) + 4 && bytes.starts_with(name, tool) && bytes.ends_with(name, ".cho"));
                         rewritten = r;
                         refused = why;
                     } else {

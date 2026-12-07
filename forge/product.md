@@ -3,8 +3,7 @@
 Decisions only. How each thing is built is in `docs/` and the README. Where this file and the README differ, the README
 is right and this file is to be mended.
 
-**Status: a draft for the board** (2026-12-07). The intents' order below is proposed; the board confirms or reorders it,
-and Forge works only on what is confirmed.
+**Status: confirmed by the board** (2026-12-07). Forge works only on the intents below, in their order.
 
 ## What it is for
 
@@ -29,7 +28,7 @@ The README's "What it cannot do" is the list; these lines are the decisions behi
 - **Every answer stays JSON against its schema;** a change to a schema is a change for the board.
 - **No claim that agents do better with these tools** until the agent-in-the-loop evaluation is run (issues #9, #58).
 
-## Intents, in the board's order *(proposed)*
+## Intents, in the board's order (confirmed 2026-12-07)
 
 1. **Keep main green and the pins current.**
    - CI on main stays green.

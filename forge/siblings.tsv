@@ -2,3 +2,10 @@ cancho	alpibrusl/cancho	needs	draft
 cancho-os	alpibrusl/cancho-os	feeds	draft
 cancho-agent	alpibrusl/cancho-agent	feeds	draft
 cancho-forge	alpibrusl/cancho-forge	beside	draft
+cancho-fetch	alpibrusl/cancho-fetch	feeds	draft
+cancho-flow	alpibrusl/cancho-flow	feeds	draft
+cancho-ml	alpibrusl/cancho-ml	feeds	draft
+cancho-mqtt	alpibrusl/cancho-mqtt	feeds	draft
+cancho-rl	alpibrusl/cancho-rl	feeds	draft
+cancho-stats	alpibrusl/cancho-stats	feeds	draft
+cancho-table	alpibrusl/cancho-table	feeds	draft

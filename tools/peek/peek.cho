@@ -277,7 +277,7 @@ fn read_bytes[&h, &f](heap: &!h Heap, file: &!f File, from: int, to: int, budget
         }
     }
     var next = 0 - 1;
-    if truncated {
+    if truncated || at < size {
         next = at;
     }
     var binary = false;

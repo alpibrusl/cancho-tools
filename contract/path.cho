@@ -197,8 +197,7 @@ fn path_error[&h, &g, &r](heap: &!h Heap, e: fail.Errors, args: &g Args, rule: &
         w = fail.no_repair(heap, w);
     }
     w = fail.detail_open(heap, w);
-    w = json.put_key(heap, w, "path");
-    w = json.put_string(heap, w, arg(args, at));
+    w = fail.detail_text(heap, w, "path", arg(args, at));
     w = json.put_key(heap, w, "position");
     w = json.put_int(heap, w, at);
     return fail.add(heap, e, w);
@@ -356,4 +355,13 @@ pub fn baked[&h, &g](heap: &!h Heap, args: &g Args, baked: &static [byte], given
     var out = buffer.empty(heap, len(baked));
     out = buffer.append(heap, out, baked);
     return (out, e);
+}
+
+// A whole detail object naming `shown`: `{"path":…}`, with the path as text_or_bytes (a string when it is UTF-8, `{"b64": …}` when it is not).
+pub fn path_detail[&h, &p](heap: &!h Heap, shown: &p [byte]) -> [heap] buffer.Buffer {
+    var w = json.writer(heap, 64);
+    w = json.begin_object(heap, w);
+    w = fail.detail_text(heap, w, "path", shown);
+    w = json.end_object(heap, w);
+    return json.finish(w);
 }

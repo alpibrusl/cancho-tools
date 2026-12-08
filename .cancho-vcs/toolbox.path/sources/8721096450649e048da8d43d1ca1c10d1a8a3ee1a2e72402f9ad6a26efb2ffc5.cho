@@ -197,8 +197,7 @@ fn path_error[&h, &g, &r](heap: &!h Heap, e: fail.Errors, args: &g Args, rule: &
         w = fail.no_repair(heap, w);
     }
     w = fail.detail_open(heap, w);
-    w = json.put_key(heap, w, "path");
-    w = json.put_string(heap, w, arg(args, at));
+    w = fail.detail_text(heap, w, "path", arg(args, at));
     w = json.put_key(heap, w, "position");
     w = json.put_int(heap, w, at);
     return fail.add(heap, e, w);

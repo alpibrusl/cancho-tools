@@ -2416,7 +2416,11 @@ fn run[&h, &g, &f, &i](heap: &!h Heap, args: &g Args, fs: &f Fs(""), io: &!i Io)
     let (parsed, e) = cli.parse(heap, args, flag_table(), fail.empty_in(heap, extra()));
     var status = 0;
     borrow parsed as &p in {
-        status = body(heap, args, p, fs, io, e);
+        if two_compressed_paths(p, args) {
+            status = refuse_compressed_paths(heap, io, args, p, e);
+        } else {
+            status = body(heap, args, p, fs, io, e);
+        }
     }
     cli.drop(heap, parsed);
     return status;
@@ -2446,4 +2450,48 @@ fn main(world: World) -> [] int {
     release(fs);
     release(io);
     return status;
+}
+
+fn two_compressed_paths[&p, &g](parsed: &p cli.Parsed, args: &g Args) -> [args] bool {
+    let table = flag_table();
+    if !bytes.equal(cli.text(args, parsed, table, "op"), "create") {
+        return false;
+    }
+    let format = cli.text(args, parsed, table, "as");
+    if !bytes.equal(format, "gz") && !bytes.equal(format, "zst") {
+        return false;
+    }
+    return cli.operand_count(parsed) > 2;
+}
+
+fn refuse_compressed_paths[&h, &i, &g, &p](heap: &!h Heap, io: &!i Io, args: &g Args, parsed: &p cli.Parsed, errs: fail.Errors) -> [heap, args, io_write] int {
+    let table = flag_table();
+    let format = cli.text(args, parsed, table, "as");
+    let dry = cli.has(parsed, table, "dry-run");
+    var full = fail.simple(heap, errs, "args.too-many-operands", "--as gz and --as zst compress exactly one file", "archive --op create --as gz ARCHIVE FILE", "flags", "PATH");
+    var ok = false;
+    var n = 0;
+    borrow full as &er in {
+        ok = out.error_records(heap, io, er, 0);
+        n = fail.count(er);
+    }
+    var w = out.end_open(heap, "archive", "archive.v1", false, false);
+    w = json.put_key(heap, w, "op");
+    w = json.put_string(heap, w, "create");
+    w = json.put_key(heap, w, "format");
+    w = json.put_string(heap, w, format);
+    w = json.put_key(heap, w, "entries");
+    w = json.put_int(heap, w, 0);
+    w = json.put_key(heap, w, "bytes");
+    w = json.put_int(heap, w, 0);
+    w = json.put_key(heap, w, "errors");
+    w = json.put_int(heap, w, n);
+    w = json.put_key(heap, w, "dry_run");
+    w = json.put_bool(heap, w, dry);
+    let closed = out.close_line(heap, io, w);
+    fail.drop(heap, full);
+    if ok && closed {
+        return 2;
+    }
+    return 1;
 }

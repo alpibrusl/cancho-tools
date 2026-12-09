@@ -197,7 +197,8 @@
     "valid",
     "value_index",
     "width_of",
-    "would_block"
+    "would_block",
+    "writes"
   ],
-  "functions": 255
+  "functions": 256
 }

@@ -184,7 +184,8 @@
     "valid",
     "value_index",
     "value_offset",
-    "width_of"
+    "width_of",
+    "writes"
   ],
-  "functions": 238
+  "functions": 239
 }

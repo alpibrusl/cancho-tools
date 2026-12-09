@@ -317,6 +317,8 @@ pub fn introspect[&h](heap: &!h Heap, tool: Tool, built: Built) -> [heap] buffer
         w = json.put_string(heap, w, "none: it takes no lock and cannot see what the program it starts then does");
     } else if guarantees_has(tool, "atomic") {
         w = json.put_string(heap, w, "locked: of writers racing with the same precondition, exactly one wins and the others are refused (M7)");
+    } else if writes(tool) {
+        w = json.put_string(heap, w, "written: each file is placed atomically and never over an existing one; a race for one name gives conflict.exists");
     } else {
         w = json.put_string(heap, w, "read-only: it never writes, so any number may run at once");
     }
@@ -428,6 +430,8 @@ pub fn skill[&h](heap: &!h Heap, tool: Tool, built: Built) -> [heap] buffer.Buff
         b = md(heap, b, "- **concurrency**: none; it takes no lock and cannot see what the program it starts then does.\n");
     } else if guarantees_has(tool, "atomic") {
         b = md(heap, b, "- **concurrency**: locked; of writers racing with the same precondition, exactly one wins and the others are refused, so re-read and retry.\n");
+    } else if writes(tool) {
+        b = md(heap, b, "- **concurrency**: written; each file is placed atomically and never over an existing one, so a race for one name gives conflict.exists and the loser re-reads.\n");
     } else {
         b = md(heap, b, "- **concurrency**: read-only; it never writes.\n");
     }
@@ -495,4 +499,13 @@ pub fn answer[&h, &i](heap: &!h Heap, io: &!i Io, which: int, tool: Tool, built:
         return 0;
     }
     return 1;
+}
+
+fn writes(tool: Tool) -> [] bool {
+    // A tool that writes files says so, whatever its guarantees: archive
+    // places files and is not atomic as a whole, yet is not read-only.
+    if bytes.equal(tool.reversibility, "irreversible-bounded") {
+        return true;
+    }
+    return guarantees_has(tool, "atomic");
 }

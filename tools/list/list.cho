@@ -118,10 +118,13 @@ fn sync[&h, &i, &e](heap: &!h Heap, io: &!i Io, errs: &e fail.Errors, w: Walk, t
     return Walk { seen: w.seen, reported: w.reported, truncated: w.truncated, broken: broken, emitted: fail.count(errs) };
 }
 
-// `prefix/name`, or `name` when the prefix is `.`.
+// `prefix/name`, or `name` when the prefix is `.`. The root's entries are `/name`, not `//name`:
+// a path that begins with exactly two slashes is one POSIX lets an implementation read differently.
 fn joined[&h, &p, &n](heap: &!h Heap, prefix: &p [byte], name: &n [byte]) -> [heap] buffer.Buffer {
     var b = buffer.empty(heap, len(prefix) + len(name) + 2);
-    if !bytes.equal(prefix, ".") {
+    if bytes.equal(prefix, "/") {
+        b = buffer.push(heap, b, byte_of('/'));
+    } else if !bytes.equal(prefix, ".") {
         b = buffer.append(heap, b, prefix);
         b = buffer.push(heap, b, byte_of('/'));
     }

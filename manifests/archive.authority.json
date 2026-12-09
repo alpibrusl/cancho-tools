@@ -232,6 +232,7 @@
     "kind_file",
     "kind_file",
     "kind_name",
+    "kind_named",
     "kind_of",
     "kind_of",
     "le16",
@@ -389,5 +390,5 @@
     "xround",
     "xxh64"
   ],
-  "functions": 590
+  "functions": 591
 }

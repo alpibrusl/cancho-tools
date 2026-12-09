@@ -464,7 +464,7 @@ pub fn parse[&h, &d](heap: &!h Heap, data: &d [byte], most: int) -> [heap] Entri
                             borrow clean as &c in {
                                 let held = names_size;
                                 names_size = names_size + buffer.size(c);
-                                e = add(heap, e, buffer.bytes(c), held, kind_of(flag), size, body_at, mode, flagged);
+                                e = add(heap, e, buffer.bytes(c), held, kind_named(flag, buffer.bytes(r)), size, body_at, mode, flagged);
                             }
                             buffer.drop(heap, clean);
                         }
@@ -1035,4 +1035,15 @@ pub fn finish[&h](heap: &!h Heap, out: buffer.Buffer) -> [heap] buffer.Buffer {
         used = buffer.size(r);
     }
     return pad_to(heap, o, used + 1024, used);
+}
+
+// The kind of an entry from its type flag and its name as the archive spells it. A V7 header has no
+// directory type: a regular file whose name ends in `/` is a directory (GNU tar and Python's tarfile
+// read it so), so the trailing slash is the only mark there is.
+fn kind_named[&r](flag: int, raw: &r [byte]) -> [] int {
+    let class = kind_of(flag);
+    if class == kind_file() && len(raw) > 0 && int_of(raw[len(raw) - 1]) == '/' {
+        return kind_directory();
+    }
+    return class;
 }

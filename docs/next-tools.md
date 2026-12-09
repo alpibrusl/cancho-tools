@@ -627,3 +627,49 @@ many-file benchmark exists (§10.2).
    without a journal, which is a file-system, not a tool.)
 2. Does `--expect N` mean per file, or in total? This design says per file, because a total hides which file is wrong.
 3. Is a `plan` tool in scope at all? (§10.4 says what it would take; it is not recommended without §10.2's number.)
+
+## 11. What cancho-os agents need: the gap list *(2026-12-09; design only, nothing built)*
+
+The owner's direction: cancho-tools is to be the command line of cancho-os, with agents as its first users, and tools may be added
+where a need is shown. This section is the evidence for what to add. It is read from cancho-os `origin/main` at `1be3351` (its scripts,
+`docs/`, `src/`, `board/`, `tests/` and issues), **not** from a Linux command list: cancho-os is not Linux, and a need is counted only
+where an agent on cancho-os shows it.
+
+**How it was counted, and its limit.** 135 command lines typed under agent keys in the test scripts, plus the places (docs, scripts,
+issues) where each need appears. There are **no transcripts of agents working on their own** in the repository: the only real-model runs
+are `docs/agent.md` sections 2 and 10 (six tool calls in all) and `docs/demo-arm.md` section 12. So the counts are what the designers
+wrote and tested, not measured use, and the order below is a guide, not a measurement.
+
+### 11.1 The main finding: most gaps are the OS's, not the toolbox's
+
+Of the twenty needs found, fourteen belong to cancho-os itself (a kernel command, a grant, an effect), not to a command-line tool:
+answering another agent's request or approving its tool, undoing a change or a run, knowing one's own grants before acting, handing part
+of a job to another agent with less authority, parseable answers from the kernel's own commands, limits on time, tokens, bytes and writes,
+bringing a file on and getting a whole answer back, reaching another machine, using the arm or a camera, running a program another agent
+wrote, starting and stopping long work, compiling on the board, using a secret without reading it, and knowing why a read or write was
+refused. Each is cited in the survey's table (kept with the cancho-os evidence, not repeated here). **"Everything cancho-os needs" is
+therefore mostly not a list of tools.** A tool written for any of them would be a second, weaker way to do what the OS must do once.
+
+### 11.2 What belongs in cancho-tools
+
+| rank | need, in the agent's terms | evidence on cancho-os | today | what is missing |
+|---|---|---|---|---|
+| 1 | **Read back what a run did**: keep the record's lines for one key, drop the network ones, take the last N, pick fields | `cat LOG.TXT` in 15 test scripts; `docs/forge.md:86`; `docs/independent.md` D; both demos filter on the host (`docs/demo/approve.py:190`, `docs/demo/injection.py:100`: `grep -v ' net ' \| tail -6 \| cut`) | `runs` (the OS's) answers JSON; `peek` reads the file, `seek` finds lines, `tally --field` counts | a way to select and project fields of record lines on the board. `table` (section 5) does this but is in its own repository and not on the board |
+| 2 | **Know what the tools offer without 9,000 tokens of descriptions** | `docs/agent-tools.md:81` (35 KB tool list per request); `docs/agentic-os.md:48`; cancho-tools #59 | each tool's `introspect`/`skill`, `generated/mcp/tools.cho` | a short skill (the shape of #59); the grants half is the OS's |
+| 3 | **Call the board's tools from inside the model's loop, not copies of them** | `docs/agent-tools.md:36`; `docs/agent.md:381` ("a second implementation of … `peek` and `seek`"); `src/agentprog.cho` rewrites read/search/list/write | four functions written again in the agent program | the compiler's half is cancho#970 (an `Args` lent from bytes, an `Io` that captures); the toolbox's half is publishing the MCP tables (`server/mcp.cho` `argv_for`, `faults`) as a module |
+| 4 | **Change many files in one step** | cancho-tools #59 (150+ calls for bulk edits); section 10.2-10.3; the 8-writes-per-run cap (`docs/agent.md:407`) | one call per file | section 10.3 Option A, designed, not built |
+| 5 | **Remove a file it made; make a directory** | `agents.sh:77`, `asks.sh:77` (agent `remove` refused); `docs/lending.md:199` (no `remove:` or `mkdir:` effect); `docs/principals.md:36` | not possible for an agent | the OS first (an effect, a record line); then `move --remove` and a make-directory verb. **Unchecked:** `move --remove`'s tombstone begins with `.`, which `ksys.named` refuses (`src/ksys.cho:395`), so it may not work on the board at all |
+| 6 | **Copy a file** | `agents.sh:78` (agent `copy` refused) | `peek` then `write --stdin` | weak evidence (two places); not proposed |
+
+Considered and rejected, for want of any agent asking on cancho-os: regular-expression search, `diff` (the write tools already return
+one), moving across directories, sorting and cutting in general (only need 1's record lines), `archive` on the board, process listing
+and signals (the OS's `start`/`programs`/`end` serve the real need).
+
+### 11.3 What this suggests, for the owner to decide
+
+1. The order of work for cancho-tools from cancho-os's side is: **1** (record lines on the board: bring `table`'s select and project, or
+   a narrower verb, on board), **2** (the short skill), **4** (bulk edits); **3** waits on cancho#970.
+2. The larger list (section 11.1) is cancho-os work, and is already in its issues and docs (#107-#113 and the documents cited).
+3. **Measure before building**: a run of a real agent on the board doing a real task, its transcript kept, would turn these counts of
+   design intent into counts of use. None exists yet.
+4. Check need 5's caveat on the board before anything is built on `move --remove`.

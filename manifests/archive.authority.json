@@ -180,6 +180,10 @@
     "go_on",
     "guarantee_keys",
     "guarantees_has",
+    "h_enter",
+    "h_mask",
+    "h_mode",
+    "h_rem",
     "has",
     "has$int",
     "has_body",
@@ -390,5 +394,5 @@
     "xround",
     "xxh64"
   ],
-  "functions": 591
+  "functions": 596
 }

@@ -277,86 +277,95 @@ fn emit[&s, &w, &c](st: &!s [int], win: &w [byte], table: &c [int]) -> [] int {
     return output();
 }
 
-// The gzip header (RFC 1952): everything up to the first block, from the front of the input.
+// The gzip header (RFC 1952), read as a stream: each field is consumed as it arrives, so no length of header needs the
+// input to hold it. FNAME is kept up to 1024 bytes; FEXTRA and FCOMMENT of any length are skipped.
 fn head[&s, &r, &n](st: &!s [int], inb: &!r [byte], name: &!n [byte]) -> [] int {
     let end = st[s_end()];
     let eof = st[s_eof()];
-    if end >= 2 && (int_of(inb[0]) != 0x1f || int_of(inb[1]) != 0x8b) {
-        return failed(10);
-    }
-    if end < 2 && eof == 1 {
-        return failed(10);
-    }
-    // No member is shorter than 18 bytes (a header, a stored empty block, a trailer), as `archive.flate.gunzip` says.
-    if end < 18 {
-        if eof == 1 {
-            return failed(12);
+    let at = st[s_at()];
+    let avail = end - at;
+    if st[h_mode()] == 0 {
+        if avail >= 2 && (int_of(inb[at]) != 0x1f || int_of(inb[at + 1]) != 0x8b) {
+            return failed(10);
         }
-        return want(st, inb);
-    }
-    let flags = int_of(inb[3]);
-    if int_of(inb[2]) != 8 || flags & 0xe0 != 0 {
-        return failed(11);
-    }
-    var at = 10;
-    var more = false;
-    if flags & 4 != 0 {
-        if at + 2 > end {
-            more = true;
-        } else {
-            at = at + 2 + (int_of(inb[at]) | int_of(inb[at + 1]) << 8);
+        if avail < 2 && eof == 1 {
+            return failed(10);
         }
-    }
-    var name_from = 0;
-    var name_size = 0;
-    if flags & 8 != 0 && !more {
-        name_from = at;
-        while at < end && int_of(inb[at]) != 0 {
-            at = at + 1;
+        // No member is shorter than 18 bytes, as `archive.flate.gunzip` says.
+        if avail < 18 {
+            if eof == 1 {
+                return failed(12);
+            }
+            return want(st, inb);
         }
-        name_size = at - name_from;
-        if at >= end {
-            more = true;
-        } else {
-            at = at + 1;
-        }
-    }
-    if flags & 16 != 0 && !more {
-        while at < end && int_of(inb[at]) != 0 {
-            at = at + 1;
-        }
-        if at >= end {
-            more = true;
-        } else {
-            at = at + 1;
-        }
-    }
-    if flags & 2 != 0 && !more {
-        at = at + 2;
-    }
-    if at > end {
-        more = true;
-    }
-    if more {
-        if eof == 1 {
-            return failed(12);
-        }
-        if at > input_size() || end >= input_size() {
+        let method = int_of(inb[at + 2]);
+        let flags = int_of(inb[at + 3]);
+        if method != 8 || flags & 0xe0 != 0 {
             return failed(11);
         }
+        st[s_at()] = at + 10;
+        st[s_name_len()] = 0;
+        h_set(st, flags, 0);
+        return go_on();
+    }
+    let mode = st[h_mode()];
+    let flags = mode % 256;
+    let g = mode / 256 - 1;
+    if g >= 4 {
+        st[s_buf()] = 0;
+        st[s_count()] = 0;
+        st[s_phase()] = p_block();
+        return go_on();
+    }
+    if g == 0 && st[h_rem()] < 0 {
+        if avail < 2 {
+            if eof == 1 {
+                return failed(12);
+            }
+            return want(st, inb);
+        }
+        st[h_rem()] = int_of(inb[at]) | int_of(inb[at + 1]) << 8;
+        st[s_at()] = at + 2;
+        return go_on();
+    }
+    if g == 0 || g == 3 {
+        var k = st[h_rem()];
+        if k > avail {
+            k = avail;
+        }
+        st[s_at()] = at + k;
+        st[h_rem()] = st[h_rem()] - k;
+        if st[h_rem()] == 0 {
+            h_set(st, flags, g + 1);
+            return go_on();
+        }
+        if eof == 1 {
+            return failed(12);
+        }
         return want(st, inb);
     }
-    var kept = name_size;
-    if kept > name_room() {
-        kept = name_room();
+    // FNAME (group 1) or FCOMMENT (group 2): zero-terminated, with no length limit.
+    var k = at;
+    var found = false;
+    while k < end && !found {
+        let c = int_of(inb[k]);
+        if c == 0 {
+            found = true;
+        } else if g == 1 && st[s_name_len()] < name_room() {
+            name[st[s_name_len()]] = inb[k];
+            st[s_name_len()] = st[s_name_len()] + 1;
+        }
+        k = k + 1;
     }
-    copy_into(name[0..kept], inb[name_from..name_from + kept]);
-    st[s_name_len()] = kept;
-    st[s_at()] = at;
-    st[s_buf()] = 0;
-    st[s_count()] = 0;
-    st[s_phase()] = p_block();
-    return go_on();
+    st[s_at()] = k;
+    if found {
+        h_set(st, flags, g + 1);
+        return go_on();
+    }
+    if eof == 1 {
+        return failed(12);
+    }
+    return want(st, inb);
 }
 
 // Align to a byte, give back whole bytes the bit buffer took ahead, and go to the trailer.
@@ -695,4 +704,49 @@ pub fn step[&i](inf: &!i Inflater) -> [] int {
         }
     }
     return result;
+}
+
+fn h_mode() -> [] int {
+    return 14;
+}
+
+fn h_rem() -> [] int {
+    return 15;
+}
+
+// The bit of the gzip flags byte that names header group `g`: 0 FEXTRA, 1 FNAME, 2 FCOMMENT, 3 FHCRC.
+fn h_mask(g: int) -> [] int {
+    if g == 0 {
+        return 4;
+    }
+    if g == 1 {
+        return 8;
+    }
+    if g == 2 {
+        return 16;
+    }
+    return 2;
+}
+
+// The first header group from `g` on that the flags name; 4 when none is left.
+fn h_enter(flags: int, g: int) -> [] int {
+    var k = g;
+    while k < 4 && flags & h_mask(k) == 0 {
+        k = k + 1;
+    }
+    return k;
+}
+
+// Record that the header is now in group `g` (or past them all, at 4), with the flags it has.
+fn h_set[&s](st: &!s [int], flags: int, g: int) -> [] int {
+    let k = h_enter(flags, g);
+    st[h_mode()] = 256 * (k + 1) + flags;
+    if k == 0 {
+        st[h_rem()] = 0 - 1;
+    } else if k == 3 {
+        st[h_rem()] = 2;
+    } else {
+        st[h_rem()] = 0;
+    }
+    return k;
 }

@@ -365,6 +365,9 @@ fn body[&h, &g, &p, &f, &i](heap: &!h Heap, args: &g Args, parsed: &p cli.Parsed
     if len(cli.text(args, parsed, table, "delim")) != 1 {
         e = flag_problem(heap, e, "args.bad-value", "--delim is one byte", "--delim , or --delim ':'", "--delim");
     }
+    if cli.has(parsed, table, "delim") && !cli.has(parsed, table, "field") {
+        e = flag_problem(heap, e, "args.bad-value", "--delim is only meaningful with --field: without --field tally counts whole lines", "give --field N with --delim, or leave --delim out", "--delim");
+    }
     if cli.nat(args, parsed, table, "top") > key_ceiling() {
         e = flag_problem(heap, e, "args.bad-value", "--top is above the ceiling", "1000000 is the most this tool reports", "--top");
     }

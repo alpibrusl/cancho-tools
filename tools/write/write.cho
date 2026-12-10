@@ -431,14 +431,20 @@ fn beneath[&h, &g, &p, &f, &r, &s, &c, &a](heap: &!h Heap, args: &g Args, parsed
     }
     match place.parent(fs, root, shown, full) {
         DirOpened::Failed(reason) => {
-            if reason == 2 && making {
+            if reason == 2 && making && dry {
                 // A dry run of --create --parents beneath a directory that is not there yet: nothing is made, and the
                 // plan is the file's creation, with the whole content as what is added.
                 let (lines, truncated) = diff.hunks(heap, "", content, cli.nat(args, parsed, table, "max-diff-lines"));
                 return (e, Outcome { changed: false, created: true, planned: true, bytes: len(content), diff_truncated: truncated }, buffer.empty(heap, 1), lines);
             }
             if reason == 2 && cli.has(parsed, table, "create") {
-                var w = fail.open(heap, "io.not-found", "the directory that would hold the file does not exist", "add --parents to make it, or write beneath a directory that exists");
+                var message: &static [byte] = "the directory that would hold the file does not exist";
+                var hint: &static [byte] = "add --parents to make it, or write beneath a directory that exists";
+                if making {
+                    // --parents makes the directories between the root and the file, never the root itself.
+                    hint = "--parents does not make --root itself: create the root directory first, or check --root";
+                }
+                var w = fail.open(heap, "io.not-found", message, hint);
                 w = fail.no_repair(heap, w);
                 w = fail.detail_open(heap, w);
                 w = json.put_key(heap, w, "path");

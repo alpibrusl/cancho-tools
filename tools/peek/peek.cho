@@ -38,7 +38,7 @@ import toolbox.place;
 import toolbox.text;
 
 fn flag_table() -> [] &static [byte] {
-    return "root||path|root||resolve PATH relative to this directory and refuse paths outside it;lines|n|text|none|1:100|the lines A:B to return, 1-based and inclusive, A: runs to the end of the file or the budget;bytes|c|text|none||the bytes A:B to return, 0-based and end-exclusive;max-bytes||nat|none|65536|the most text returned, past it the answer is truncated with a next cursor (ceiling 16777216);max-line-bytes||nat|none|1048576|the longest line returned whole, a longer one is limit.line-too-long (ceiling 16777216);count-lines||bool|none||read to the end and report total_lines;format||choice:json/text|none|json|json for a program, text (cat -n) for a person";
+    return "root||path|root||resolve PATH relative to this directory and refuse paths outside it;lines|n|text|none|1:100|the lines A:B to return, 1-based and inclusive, A: runs to the end of the file or the budget;bytes|c|text|none||the bytes A:B to return, 0-based and end-exclusive;max-bytes||nat|none|65536|the most text returned, past it the answer is truncated with a next cursor (ceiling 16777216);max-line-bytes||nat|none|1048576|the longest line returned whole, a longer one is limit.line-too-long (ceiling 16777216);count-lines||bool|none||applies to --lines: read to the end and report total_lines;format||choice:json/text|none|json|json for a program, text (cat -n) for a person";
 }
 
 fn tool() -> [] describe.Tool {
@@ -462,7 +462,11 @@ fn run[&h, &g, &f, &i](heap: &!h Heap, args: &g Args, fs: &f Fs(""), io: &!i Io)
     let (parsed, e) = cli.parse(heap, args, flag_table(), fail.empty(heap));
     var status = 0;
     borrow parsed as &p in {
-        status = body(heap, args, p, fs, io, e);
+        if cli.has(p, flag_table(), "bytes") && cli.has(p, flag_table(), "count-lines") {
+            status = refuse_conflict(heap, e, io);
+        } else {
+            status = body(heap, args, p, fs, io, e);
+        }
     }
     cli.drop(heap, parsed);
     return status;
@@ -488,5 +492,15 @@ fn main(world: World) -> [] int {
     release(args);
     release(fs);
     release(io);
+    return status;
+}
+
+fn refuse_conflict[&h, &i](heap: &!h Heap, e: fail.Errors, io: &!i Io) -> [heap, io_write, err_write] int {
+    let e2 = flag_problem(heap, e, "args.conflict", "--count-lines counts lines, and a --bytes range reads no line structure", "drop --bytes, or drop --count-lines; --count-lines applies to --lines", "--bytes --count-lines");
+    var status = 0;
+    borrow e2 as &er in {
+        status = out.respond(heap, io, "peek", "peek.v1", "0.1.0", "{}", "", er, false, "", 0);
+    }
+    fail.drop(heap, e2);
     return status;
 }

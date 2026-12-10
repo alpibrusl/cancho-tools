@@ -952,7 +952,7 @@ pub fn split_point[&n](name: &n [byte]) -> [] int {
 // function of the arguments. Answers the buffer and 0, or 1 when the name cannot be written.
 pub fn header[&h, &n](heap: &!h Heap, out: buffer.Buffer, name: &n [byte], size: int, directory: bool, mode: int) -> [heap] (buffer.Buffer, int) {
     let cut = split_point(name);
-    if cut == 0 - 2 || len(name) > 255 {
+    if cut == 0 - 2 || len(name) > 256 {
         return (out, 1);
     }
     var shown = name;

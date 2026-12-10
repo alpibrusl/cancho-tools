@@ -652,3 +652,38 @@ pub fn test_a_pax_header_over_64_kib_is_refused_when_all_there_and_cut_when_not[
     buffer.drop(heap, t);
     return 0;
 }
+
+pub fn test_a_256_byte_name_that_splits_at_155_is_written_and_read_back[&h](heap: &!h Heap) -> [heap] int {
+    // 155 bytes, a `/`, then 100 bytes: exactly what a ustar header holds (prefix 155, name 100).
+    var name = buffer.empty(heap, 256);
+    var i = 0;
+    while i < 155 {
+        name = buffer.push(heap, name, byte_of('a'));
+        i = i + 1;
+    }
+    name = buffer.push(heap, name, byte_of('/'));
+    i = 0;
+    while i < 100 {
+        name = buffer.push(heap, name, byte_of('b'));
+        i = i + 1;
+    }
+    var t = buffer.empty(heap, 2048);
+    borrow name as &n in {
+        test.assert_eq(len(buffer.bytes(n)), 256);
+        test.assert_eq(tar.split_point(buffer.bytes(n)), 155);
+        let (t1, why) = tar.header(heap, t, buffer.bytes(n), 0, false, 420);
+        test.assert_eq(why, 0);
+        t = tar.finish(heap, t1);
+        borrow t as &d in {
+            let e = tar.parse(heap, buffer.bytes(d), 100);
+            borrow e as &r in {
+                test.assert_eq(tar.count(r), 1);
+                test.assert(bytes.equal(tar.name(r, 0), buffer.bytes(n)));
+            }
+            tar.drop(heap, e);
+        }
+    }
+    buffer.drop(heap, t);
+    buffer.drop(heap, name);
+    return 0;
+}

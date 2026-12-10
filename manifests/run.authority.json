@@ -209,8 +209,9 @@
     "tool",
     "valid",
     "value_index",
+    "widens_reach",
     "width_of",
     "writes"
   ],
-  "functions": 225
+  "functions": 226
 }

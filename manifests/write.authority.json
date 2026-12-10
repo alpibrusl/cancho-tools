@@ -204,9 +204,10 @@
     "update",
     "valid",
     "value_index",
+    "widens_reach",
     "width_of",
     "would_block",
     "writes"
   ],
-  "functions": 263
+  "functions": 264
 }

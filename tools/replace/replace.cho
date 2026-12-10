@@ -125,7 +125,7 @@ fn apply[&h, &g, &p, &f, &s](heap: &!h Heap, args: &g Args, parsed: &p cli.Parse
             var go = false;
             var next = after;
             borrow had as &b in {
-                if found == 0 && expect > 0 && atomic.occurrences(have, new) == expect && !bytes.equal(old, new) {
+                if already_applied(heap, have, old, new, expect) {
                     // Already applied (see the header).
                     buffer.drop(heap, next);
                     next = buffer.empty(heap, 64);
@@ -460,4 +460,29 @@ fn main(world: World) -> [] int {
     release(fs);
     release(io);
     return status;
+}
+
+fn already_applied[&h, &t, &o, &n](heap: &!h Heap, text: &t [byte], old: &o [byte], new: &n [byte], expect: int) -> [heap] bool {
+    if expect <= 0 || bytes.equal(old, new) {
+        return false;
+    }
+    if atomic.occurrences(text, new) != expect {
+        return false;
+    }
+    if atomic.occurrences(text, old) == 0 {
+        return true;
+    }
+    // `--old` still occurs. That is only the replacement's own doing when `--new` contains `--old`
+    // (`v1` to `v1.1`): every remaining `--old` must then lie inside a `--new`, so removing the `--new`
+    // occurrences must leave no `--old`.
+    if atomic.occurrences(new, old) == 0 {
+        return false;
+    }
+    let rest = atomic.replaced(heap, text, new, "");
+    var left = false;
+    borrow rest as &r in {
+        left = atomic.occurrences(buffer.bytes(r), old) > 0;
+    }
+    buffer.drop(heap, rest);
+    return !left;
 }

@@ -209,7 +209,8 @@
     "tool",
     "valid",
     "value_index",
-    "width_of"
+    "width_of",
+    "writes"
   ],
-  "functions": 224
+  "functions": 225
 }

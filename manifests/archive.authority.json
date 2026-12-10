@@ -386,8 +386,9 @@
     "was_seen",
     "width_of",
     "window_size",
+    "writes",
     "xround",
     "xxh64"
   ],
-  "functions": 590
+  "functions": 591
 }

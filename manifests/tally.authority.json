@@ -201,7 +201,8 @@
     "value_at$int",
     "value_index",
     "value_offset",
-    "width_of"
+    "width_of",
+    "writes"
   ],
-  "functions": 256
+  "functions": 257
 }

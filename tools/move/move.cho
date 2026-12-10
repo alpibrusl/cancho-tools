@@ -452,6 +452,15 @@ fn beneath[&h, &g, &p, &f, &r, &s, &u, &t, &w](heap: &!h Heap, args: &g Args, pa
         e = fail.io_error(heap, e, 21, true, from_shown);
         return (e, no_outcome(), buffer.empty(heap, 1));
     }
+    if sidecar(name) {
+        // A lock sidecar is held by writers while they work; renaming it would let a second writer lock a new one.
+        var w = fail.open(heap, "path.bad-name", "PATH is a lock sidecar, which writers hold while they work; move never renames one", "move the file the lock belongs to, not its .cancho-lock sidecar");
+        w = fail.no_repair(heap, w);
+        w = fail.detail_open(heap, w);
+        w = fail.detail_text(heap, w, "path", from_shown);
+        e = fail.add(heap, e, w);
+        return (e, no_outcome(), buffer.empty(heap, 1));
+    }
     match place.parent(fs, root, from_shown, full) {
         DirOpened::Failed(reason) => {
             e = fail.io_error(heap, e, reason, true, from_shown);
@@ -665,4 +674,8 @@ fn main(world: World) -> [] int {
     release(fs);
     release(io);
     return status;
+}
+
+fn sidecar[&n](name: &n [byte]) -> [] bool {
+    return len(name) >= 12 && bytes.equal(name[len(name) - 12..len(name)], ".cancho-lock");
 }

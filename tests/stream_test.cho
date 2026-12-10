@@ -238,3 +238,33 @@ pub fn test_damage_has_the_status_gunzip_gives[&h](heap: &!h Heap) -> [heap] int
     buffer.drop(heap, data);
     return 0;
 }
+
+pub fn test_a_header_over_64_kib_streams_as_gunzip_reads_it[&h](heap: &!h Heap) -> [heap] int {
+    // A gzip member whose FCOMMENT is 70,000 bytes: longer than the 64 KiB input buffer, so the header cannot be held whole.
+    let zipped = flate.gzip(heap, "meeting notes, line\nmeeting notes, line\n");
+    var long = buffer.empty(heap, 80000);
+    borrow zipped as &z in {
+        let all = buffer.bytes(z);
+        long = buffer.append(heap, long, all[0..3]);
+        long = buffer.push(heap, long, byte_of(0x10));
+        long = buffer.append(heap, long, all[4..10]);
+        var k = 0;
+        while k < 70000 {
+            long = buffer.push(heap, long, byte_of('c'));
+            k = k + 1;
+        }
+        long = buffer.push(heap, long, byte_of(0));
+        long = buffer.append(heap, long, all[10..len(all)]);
+    }
+    buffer.drop(heap, zipped);
+    borrow long as &l in {
+        let (out, result) = through(heap, buffer.bytes(l), 4096, 1000000);
+        test.assert_eq(result, stream.done());
+        borrow out as &o in {
+            test.assert_eq(buffer.size(o), 40);
+        }
+        buffer.drop(heap, out);
+    }
+    buffer.drop(heap, long);
+    return 0;
+}

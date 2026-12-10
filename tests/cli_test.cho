@@ -113,3 +113,10 @@ pub fn test_a_name_is_found_whole_not_by_its_prefix() -> [] int {
     test.assert_eq(cli.index_of("", ""), 0 - 1);
     return 0;
 }
+
+pub fn test_a_flag_that_widens_the_tool_is_never_suggested() -> [] int {
+    let t = "parents||bool|none||make missing directories;max-count|m|nat|none|-1|stop after this many";
+    test.assert_eq(cli.nearest(t, "parent"), 0 - 1);
+    test.assert_eq(cli.nearest(t, "max-cont"), 1);
+    return 0;
+}

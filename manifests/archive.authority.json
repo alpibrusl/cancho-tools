@@ -384,11 +384,12 @@
     "w_rlex",
     "w_size",
     "was_seen",
+    "widens_reach",
     "width_of",
     "window_size",
     "writes",
     "xround",
     "xxh64"
   ],
-  "functions": 591
+  "functions": 592
 }

@@ -171,8 +171,9 @@
     "update",
     "valid",
     "value_index",
+    "widens_reach",
     "width_of",
     "writes"
   ],
-  "functions": 226
+  "functions": 227
 }

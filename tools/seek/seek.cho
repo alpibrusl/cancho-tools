@@ -640,7 +640,7 @@ fn body[&h, &g, &p, &f, &i](heap: &!h Heap, args: &g Args, parsed: &p cli.Parsed
     buffer.drop(heap, root);
 
     if !refused && cli.has(parsed, table, "require-match") && t.found == 0 {
-        e = fail.simple(heap, e, "precondition.no-match", "--require-match was given and nothing matched", "", "", "");
+        e = fail.simple(heap, e, "precondition.no-match", "--require-match was given and nothing matched", "check the pattern, the letter case (--ascii-case-insensitive), and the files named; without --require-match, no match is a success", "", "");
         borrow e as &er in {
             t = sync(heap, io, er, t, text_mode);
         }

@@ -101,10 +101,12 @@ fn guarantees_has(tool: Tool, key: &static [byte]) -> [] bool {
     return false;
 }
 
-// Whether this tool can exit with `code`: 0 always, 9 for a tool that
-// dry-runs, otherwise a code one of its rules maps to.
+// Whether this tool can exit with `code`: 0 always, 1 always (a tool that
+// writes a file or reads one can answer io.read-failed or io.write-failed,
+// which the shared catalogue maps to 1), 9 for a tool that dry-runs,
+// otherwise a code one of its rules maps to.
 fn emits(tool: Tool, code: int) -> [] bool {
-    if code == 0 {
+    if code == 0 || code == 1 {
         return true;
     }
     if code == 9 {

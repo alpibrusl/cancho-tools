@@ -4,6 +4,8 @@ import std.bytes;
 import std.test;
 import toolbox.cli;
 import toolbox.rules;
+import std.buffer;
+import toolbox.describe;
 
 fn table() -> [] &static [byte] {
     return "max-count|m|nat|none|-1|stop after this many;require-match||bool|none||exit 8 when nothing matched;format||choice:ndjson/text|none|ndjson|output form;root||path|root||the directory paths are relative to";
@@ -111,5 +113,18 @@ pub fn test_a_name_is_found_whole_not_by_its_prefix() -> [] int {
     test.assert_eq(cli.index_of(t, ""), 3);
     test.assert_eq(cli.index_of(t, "max|m"), 0 - 1);
     test.assert_eq(cli.index_of("", ""), 0 - 1);
+    return 0;
+}
+
+pub fn test_introspect_declares_exit_code_one[&h](heap: &!h Heap) -> [heap] int {
+    let tool = describe.Tool { name: "t", version: "0", summary: "s", usage: "t", output: "document", schema: "t.v1", flags: "", operands: "", rules: "args.unknown-flag", extra_rules: "", limits: "", reversibility: "reversible-cheap", stdin: "no", guarantees: "" };
+    let built = describe.Built { authority: "{}", schema: "{}", compiler: "test" };
+    let out = describe.introspect(heap, tool, built);
+    var found = false;
+    borrow out as &r in {
+        found = bytes.find(buffer.bytes(r), "\"code\":1,") >= 0;
+    }
+    buffer.drop(heap, out);
+    test.assert(found);
     return 0;
 }

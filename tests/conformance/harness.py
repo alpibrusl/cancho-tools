@@ -26,7 +26,7 @@ TOOLS = ["seek", "write", "replace", "peek", "jsonq", "tally", "hash", "list", "
 # are claims `run` deliberately does not make and `archive` makes in a different form.
 ADDED = ["archive", "run"]
 EVERY = TOOLS + ADDED
-STREAMS = {"seek", "hash", "list"}
+STREAMS = {"seek", "hash", "list", "token"}
 TRAPS = {132, 134, 136, 139, -4, -6, -8, -11}
 
 _schemas = {}

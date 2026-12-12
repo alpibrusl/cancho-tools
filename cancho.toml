@@ -73,6 +73,14 @@ sources = ["contract", "tools/archive", "generated/archive"]
 std = true
 out = "build/archive"
 
+# `token` signs with cancho-token's src/token.cho at TOKEN_REV (.github/workflows/ci.yml), checked out into deps/ by
+# scripts/deps.sh, never copied (docs/token.md section 6).
+[[bin]]
+name = "token"
+sources = ["contract", "tools/token", "generated/token", "deps/cancho-token/src/token.cho"]
+std = true
+out = "build/token"
+
 [[test]]
 name = "sha"
 sources = ["contract", "tests/sha_test.cho"]

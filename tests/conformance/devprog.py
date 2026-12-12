@@ -25,6 +25,8 @@ PROGRAMS_DEFAULT = "/opt/cancho-tools/programs"
 MCP_DEFAULT_BIN = "/opt/cancho-tools/bin"
 # The tools the MCP server lists only when it is built `--with` them.
 MCP_OPT_IN = {"run"}
+# never listed, asked or not: `token` reads a seed on standard input (dev/mcp.cho, `never_served`; docs/token.md section 5)
+MCP_NEVER = {"token"}
 
 _BUILT = {}
 

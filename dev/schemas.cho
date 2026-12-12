@@ -34,7 +34,7 @@ import dev.pyjson;
 // output names them, as the Python's did), or a file cannot be written; 2 bad usage.
 
 fn tools() -> [] &static [byte] {
-    return "seek\narchive\nhash\nlist\nwrite\nmove\nreplace\npeek\njsonq\nrun\ntally";
+    return "seek\narchive\nhash\nlist\nwrite\nmove\nreplace\npeek\njsonq\nrun\ntally\ntoken";
 }
 
 fn dialect() -> [] &static [byte] {
@@ -332,6 +332,9 @@ fn schema[&h, &n](heap: &!h Heap, tool: &n [byte]) -> [heap] buffer.Buffer {
     }
     if bytes.equal(tool, "archive") {
         return stream(heap, b, tool, "'entry':%Q['type','path','kind','size','unsafe']{'type':{'const':'entry'},'path':%T,'kind':{'enum':['file','directory','hardlink','symlink','device','fifo','sparse','other']},'size':%N,'mode':%N,'unsafe':{'type':'boolean'}},'file':%O{'type':{'const':'file'},'path':%T,'bytes':%N,'sha256':%H},'dir':%O{'type':{'const':'dir'},'path':%T}", "'op':{'enum':['list','extract','create']},'format':{'enum':['tar','tgz','gz','zip','tbz','bz2','txz','xz','tzst','zst','none']},'entries':%N,'bytes':%N,'errors':%N,'dry_run':{'type':'boolean'},'archive_sha256':%H", "archive_sha256");
+    }
+    if bytes.equal(tool, "token") {
+        return stream(heap, b, tool, "'token':%O{'type':{'const':'token'},'token':{'type':'string','pattern':'^([0-9a-f]{2})+$'},'blocks':{'type':'integer','minimum':1},'id':%H,'next_key':%H}", "'errors':%N", "");
     }
     if bytes.equal(tool, "hash") {
         return stream(heap, b, tool, "'hash':%O{'type':{'const':'hash'},'path':%T,'algo':{'enum':['sha256','sha512']},'hex':{'type':'string','pattern':'^([0-9a-f]{64}|[0-9a-f]{128})$'},'bytes':%N}", "'files':%N,'errors':%N", "");

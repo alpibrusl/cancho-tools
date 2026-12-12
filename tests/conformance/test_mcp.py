@@ -151,7 +151,7 @@ class Server(unittest.TestCase):
     def test_tools_list_is_what_introspect_says(self):
         [r], _ = talk(self.fx.root, [{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}])
         listed = {t["name"]: t for t in r["result"]["tools"]}
-        self.assertEqual(sorted(listed), sorted(b["name"] for b in devprog.project()["bin"] if b["name"] not in devprog.MCP_OPT_IN))
+        self.assertEqual(sorted(listed), sorted(b["name"] for b in devprog.project()["bin"] if b["name"] not in devprog.MCP_OPT_IN | devprog.MCP_NEVER))
         for name, t in listed.items():
             props = t["inputSchema"]["properties"]
             self.assertNotIn("root", props, name)

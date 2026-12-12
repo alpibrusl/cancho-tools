@@ -51,12 +51,15 @@ fn blurb[&n](name: &n [byte]) -> [] (&static [byte], &static [byte]) {
     if bytes.equal(name, "archive") {
         return ("tar, gzip, zip", "List, extract and create tar, zip, gzip and zstd; read bzip2 and xz. Checked whole before a file is written.");
     }
+    if bytes.equal(name, "token") {
+        return ("a signing script", "Make a capability token one block longer, signed by the seed on standard input. Refuses a wider block and the wrong key; holds no file.");
+    }
     return ("exec, timeout", "Opt-in. Start one program from a fixed directory with exact arguments, a fixed environment, a deadline and an output cap.");
 }
 
 // The order of the front page: reads first, then what changes things (`SHOWN`).
 pub fn shown() -> [] &static [byte] {
-    return "seek\nlist\npeek\njsonq\ntally\nhash\nwrite\nreplace\nmove\narchive\nrun";
+    return "seek\nlist\npeek\njsonq\ntally\nhash\nwrite\nreplace\nmove\narchive\nrun\ntoken";
 }
 
 // The element of the array `tools` whose `tool` is `name`, or -1.

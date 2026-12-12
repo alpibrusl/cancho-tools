@@ -109,6 +109,7 @@
     "exit_in_entry",
     "exit_of_in",
     "expected",
+    "extra",
     "field",
     "field_of",
     "field_of",
@@ -199,5 +200,5 @@
     "would_block",
     "writes"
   ],
-  "functions": 255
+  "functions": 256
 }

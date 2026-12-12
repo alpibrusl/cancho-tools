@@ -38,7 +38,7 @@ fn flag_table() -> [] &static [byte] {
 }
 
 fn tool() -> [] describe.Tool {
-    return describe.Tool { name: "jsonq", version: "0.1.0", summary: "Look up one JSON Pointer (RFC 6901) in one strictly parsed JSON document; the value byte for byte, its kind, keys or length, and a parse error's position as data.", usage: "jsonq [--root DIR] [--pointer /a/0/b] [--keys | --length | --type | --exists] [--max-bytes N] [--format json|text] [FILE | -]", output: "document", schema: "jsonq.v1", flags: flag_table(), operands: "FILE|path-read|0|1|the document, - or nothing reads standard input", rules: "args.unknown-flag;args.missing-value;args.bad-value;args.unexpected-value;args.duplicate-flag;args.conflict;args.too-many-operands;path.empty;path.dotdot;path.absolute;path.outside-root;path.too-long;path.symlink;io.not-found;io.not-a-directory;io.is-a-directory;io.permission-denied;io.read-failed;limit.input-too-large;parse.json;query.bad-pointer;query.no-such-path;query.wrong-kind;query.unsupported-syntax", extra_rules: "", limits: "max-bytes|4194304|33554432", reversibility: "reversible-cheap", stdin: "when FILE is - or absent", guarantees: "deterministic;idempotent" };
+    return describe.Tool { name: "jsonq", version: "0.1.0", summary: "Look up one JSON Pointer (RFC 6901) in one strictly parsed JSON document; the value byte for byte, its kind, keys or length, and a parse error's position as data.", usage: "jsonq [--root DIR] [--pointer /a/0/b] [--keys | --length | --type | --exists] [--max-bytes N] [--format json|text] [FILE | -]", output: "document", schema: "jsonq.v1", flags: flag_table(), operands: "FILE|path-read|0|1|the document, - or nothing reads standard input", rules: "args.unknown-flag;args.missing-value;args.bad-value;args.unexpected-value;args.duplicate-flag;args.conflict;args.too-many-operands;path.empty;path.dotdot;path.absolute;path.outside-root;path.too-long;path.symlink;io.not-found;io.not-a-directory;io.is-a-directory;io.permission-denied;io.read-failed;limit.input-too-large;parse.json;query.bad-pointer;query.no-such-path;query.wrong-kind;query.unsupported-syntax;limit.nesting-too-deep", extra_rules: own_rules(), limits: "max-bytes|4194304|33554432;json-depth|128|128", reversibility: "reversible-cheap", stdin: "when FILE is - or absent", guarantees: "deterministic;idempotent" };
 }
 
 fn built() -> [] describe.Built {
@@ -373,20 +373,34 @@ fn answer[&h, &g, &p, &s, &n](heap: &!h Heap, args: &g Args, parsed: &p cli.Pars
     if nodes < 0 {
         let offset = json.error_position(nodes);
         let (line, column) = position(src, offset);
-        var w = fail.open(heap, "parse.json", "the input is not one valid JSON document", "fix the document at detail.line and detail.column; it must be exactly one JSON value with nothing after it");
-        w = fail.no_repair(heap, w);
-        w = fail.detail_open(heap, w);
-        w = json.put_key(heap, w, "path");
-        w = text.put(heap, w, shown);
-        w = json.put_key(heap, w, "offset");
-        w = json.put_int(heap, w, offset);
-        w = json.put_key(heap, w, "line");
-        w = json.put_int(heap, w, line);
-        w = json.put_key(heap, w, "column");
-        w = json.put_int(heap, w, column);
-        w = json.put_key(heap, w, "reason");
-        w = json.put_string(heap, w, json.error_message(json.error_code(nodes)));
-        e = fail.add(heap, e, w);
+        let reason = json.error_message(json.error_code(nodes));
+        if bytes.equal(reason, "nesting too deep") {
+            var w = fail.open_in(heap, own_rules(), "limit.nesting-too-deep", "the document is valid JSON but nested deeper than jsonq holds", "this document is not broken: jsonq holds at most the json-depth levels introspect declares; read it with a tool that has no such cap, such as jq -c");
+            w = fail.no_repair(heap, w);
+            w = fail.detail_open(heap, w);
+            w = json.put_key(heap, w, "path");
+            w = text.put(heap, w, shown);
+            w = json.put_key(heap, w, "offset");
+            w = json.put_int(heap, w, offset);
+            w = json.put_key(heap, w, "limit");
+            w = json.put_int(heap, w, 128);
+            e = fail.add(heap, e, w);
+        } else {
+            var w = fail.open(heap, "parse.json", "the input is not one valid JSON document", "fix the document at detail.line and detail.column; it must be exactly one JSON value with nothing after it");
+            w = fail.no_repair(heap, w);
+            w = fail.detail_open(heap, w);
+            w = json.put_key(heap, w, "path");
+            w = text.put(heap, w, shown);
+            w = json.put_key(heap, w, "offset");
+            w = json.put_int(heap, w, offset);
+            w = json.put_key(heap, w, "line");
+            w = json.put_int(heap, w, line);
+            w = json.put_key(heap, w, "column");
+            w = json.put_int(heap, w, column);
+            w = json.put_key(heap, w, "reason");
+            w = json.put_string(heap, w, reason);
+            e = fail.add(heap, e, w);
+        }
     } else {
         borrow tape as &tr in {
             buffer.drop(heap, data);
@@ -526,7 +540,7 @@ fn run[&h, &g, &f, &i](heap: &!h Heap, args: &g Args, fs: &f Fs(""), io: &!i Io)
     if which != 0 {
         return describe.answer(heap, io, which, tool(), built());
     }
-    let (parsed, e) = cli.parse(heap, args, flag_table(), fail.empty(heap));
+    let (parsed, e) = cli.parse(heap, args, flag_table(), fail.empty_in(heap, own_rules()));
     var status = 0;
     borrow parsed as &p in {
         status = body(heap, args, p, fs, io, e);
@@ -556,4 +570,8 @@ fn main(world: World) -> [] int {
     release(fs);
     release(io);
     return status;
+}
+
+fn own_rules() -> [] &static [byte] {
+    return "limit.nesting-too-deep|8|never|a valid JSON document nested deeper than the json-depth limit introspect declares";
 }

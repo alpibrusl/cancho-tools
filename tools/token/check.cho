@@ -1,0 +1,842 @@
+edition 9;
+
+module tokentool.check;
+
+import std.buffer;
+import std.bytes;
+import std.crypto;
+import std.json;
+import token;
+import tokentool.keys;
+import toolbox.fail;
+import toolbox.out;
+import toolbox.place;
+import toolbox.text;
+
+// `token --op check` -- cancho-os's judge (docs/token.md, section 8). Given the owner's key and, for each board, its
+// name and a directory of what was copied off it (`LOG.TXT`, `LENT.TXT` and the files the record says lent keys
+// changed), it answers one record a link: the record follows (`record`); each line a lent key made that changed a file
+// is lent by every block of its token to its key (`line`); each such file is what its last line says (`file`); and
+// each of those tokens starts at the owner (`root`) and is, block by block, signed by the key the one before named,
+// held on that board and no wider than the one before (`block`). Every signature is verified here, with cancho-token's
+// `chain_ok`: a judge that believes the board is not one. This is the one part of the tool that knows a program's
+// words: cancho-os's record and its kinds, as cancho-os's `tests/checklent.py` reads them.
+
+// The most a board's `LOG.TXT` or `LENT.TXT` may be: a record of a few thousand lines.
+fn most_file() -> [] int {
+    return 4194304;
+}
+
+// The longest token a line of `LENT.TXT` may hold, as `--op append` makes them (`token.cho`, `most_token`).
+fn most_token() -> [] int {
+    return 16384;
+}
+
+// What a run of the judge has found so far: links answered, links that do not hold, and whether writing failed.
+pub struct Count {
+    links: int,
+    fails: int,
+    broken: bool,
+}
+
+pub fn none() -> [] Count {
+    return Count { links: 0, fails: 0, broken: false };
+}
+
+// ---- the files ----------------------------------------------------------------------------------------------------
+
+// The whole of file `name` into a buffer; and 0, or the errno that stopped the reading (27 past `most_file`).
+fn read_whole[&h, &f, &n](heap: &!h Heap, fs: &f Fs(""), name: &n [byte]) -> [heap, fs_read(""), dir_read, file_read] (buffer.Buffer, int) {
+    var b = buffer.empty(heap, 4096);
+    var errno = 0;
+    match place.open_operand(fs, "", name, name) {
+        Opened::Failed(reason) => {
+            errno = reason;
+        }
+        Opened::Ok(opened) => {
+            var file = opened;
+            borrow mut file as &!handle in {
+                region r {
+                    let chunk = alloc_slice[r](16384, byte_of(0));
+                    var going = true;
+                    while going {
+                        match file_read(handle, chunk) {
+                            Read::Got(n) => {
+                                b = buffer.append(heap, b, chunk[0..n]);
+                                var size = 0;
+                                borrow b as &bb in {
+                                    size = buffer.size(bb);
+                                }
+                                if size > most_file() {
+                                    errno = 27;
+                                    going = false;
+                                }
+                            }
+                            Read::End => {
+                                going = false;
+                            }
+                            Read::Failed(reason) => {
+                                errno = reason;
+                                going = false;
+                            }
+                        }
+                    }
+                }
+            }
+            file_close(file);
+        }
+    }
+    if errno < 0 {
+        errno = 5;
+    }
+    return (b, errno);
+}
+
+// The SHA-256 of file `name`, as lowercase hex into `hex[0..64]`; 0, or the errno that stopped the reading.
+fn sha_of_file[&f, &n, &o](fs: &f Fs(""), name: &n [byte], hex: &!o [byte]) -> [fs_read(""), dir_read, file_read] int {
+    var errno = 0;
+    match place.open_operand(fs, "", name, name) {
+        Opened::Failed(reason) => {
+            errno = reason;
+            if errno <= 0 {
+                errno = 5;
+            }
+        }
+        Opened::Ok(opened) => {
+            var file = opened;
+            borrow mut file as &!handle in {
+                region r {
+                    let chunk = alloc_slice[r](16384, byte_of(0));
+                    let state = alloc_slice[r](crypto.sha256_state_len(), 0);
+                    let digest = alloc_slice[r](32, byte_of(0));
+                    crypto.sha256_init(state);
+                    var going = true;
+                    while going {
+                        match file_read(handle, chunk) {
+                            Read::Got(n) => {
+                                crypto.sha256_update(state, chunk[0..n]);
+                            }
+                            Read::End => {
+                                going = false;
+                            }
+                            Read::Failed(reason) => {
+                                errno = reason;
+                                if errno <= 0 {
+                                    errno = 5;
+                                }
+                                going = false;
+                            }
+                        }
+                    }
+                    crypto.sha256_final(state, digest);
+                    keys.hex(digest, hex);
+                }
+            }
+            file_close(file);
+        }
+    }
+    return errno;
+}
+
+// ---- lines and fields ---------------------------------------------------------------------------------------------
+
+// Where the line that starts at `at` ends: its `\n`, or the end of `text`.
+fn line_end[&t](text: &t [byte], at: int) -> [] int {
+    var e = at;
+    while e < len(text) && int_of(text[e]) != 10 {
+        e = e + 1;
+    }
+    return e;
+}
+
+// How many fields `line` has, split by single spaces.
+fn field_count[&l](line: &l [byte]) -> [] int {
+    if len(line) == 0 {
+        return 0;
+    }
+    var n = 1;
+    var i = 0;
+    while i < len(line) {
+        if int_of(line[i]) == 32 {
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+// Field `k` of `line`, as the offsets it starts and ends at.
+fn field[&l](line: &l [byte], k: int) -> [] (int, int) {
+    var at = 0;
+    var seen = 0;
+    while seen < k && at < len(line) {
+        if int_of(line[at]) == 32 {
+            seen = seen + 1;
+        }
+        at = at + 1;
+    }
+    var e = at;
+    while e < len(line) && int_of(line[e]) != 32 {
+        e = e + 1;
+    }
+    return (at, e);
+}
+
+fn field_of[&l](line: &l [byte], k: int) -> [] &l [byte] {
+    let (a, b) = field(line, k);
+    return line[a..b];
+}
+
+// Whether `text` is `n` written in decimal.
+fn is_number[&t](text: &t [byte], n: int) -> [] bool {
+    var v = 0;
+    var i = 0;
+    if len(text) == 0 || len(text) > 18 {
+        return false;
+    }
+    while i < len(text) {
+        let c = int_of(text[i]);
+        if c < 48 || c > 57 {
+            return false;
+        }
+        v = v * 10 + (c - 48);
+        i = i + 1;
+    }
+    return v == n;
+}
+
+fn is_hex[&t](text: &t [byte], digits: int) -> [] bool {
+    if len(text) != digits {
+        return false;
+    }
+    var i = 0;
+    while i < len(text) {
+        let c = int_of(text[i]);
+        if !(c >= 48 && c <= 57 || c >= 97 && c <= 102) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// ---- the record's chain -------------------------------------------------------------------------------------------
+
+// Whether every line of `log` follows from the one before (cancho-os docs/permissions.md): its last field is the
+// SHA-256 of the one before's last field (64 zeros for the first), the rest of the line and a space; its first is its
+// number; and it is finished. 0 when all do; else the number of the first that does not. `lines[0]` is how many.
+fn record_breaks[&t, &o](log: &t [byte], lines: &!o [int]) -> [] int {
+    var first = 0;
+    var n = 0;
+    region r {
+        let prev = alloc_slice[r](64, byte_of(48));
+        let state = alloc_slice[r](crypto.sha256_state_len(), 0);
+        let digest = alloc_slice[r](32, byte_of(0));
+        let made = alloc_slice[r](64, byte_of(0));
+        var at = 0;
+        while at < len(log) {
+            let e = line_end(log, at);
+            let line = log[at..e];
+            n = n + 1;
+            var ok = e < len(log);
+            var last = len(line) - 1;
+            while last >= 0 && int_of(line[last]) != 32 {
+                last = last - 1;
+            }
+            let nf = field_count(line);
+            ok = ok && last > 0 && len(line) - last - 1 == 64 && nf >= 11 && nf <= 13 && is_number(field_of(line, 0), n);
+            if ok {
+                crypto.sha256_init(state);
+                crypto.sha256_update(state, prev);
+                crypto.sha256_update(state, line[0..last + 1]);
+                crypto.sha256_final(state, digest);
+                keys.hex(digest, made);
+                ok = bytes.equal(made, line[last + 1..len(line)]);
+            }
+            if !ok && first == 0 {
+                first = n;
+            }
+            if last >= 0 && len(line) - last - 1 == 64 {
+                var i = 0;
+                while i < 64 {
+                    prev[i] = line[last + 1 + i];
+                    i = i + 1;
+                }
+            }
+            at = e + 1;
+        }
+    }
+    lines[0] = n;
+    return first;
+}
+
+// ---- tokens -------------------------------------------------------------------------------------------------------
+
+fn u16_at[&t](tk: &t [byte], at: int) -> [] int {
+    return int_of(tk[at]) * 256 + int_of(tk[at + 1]);
+}
+
+fn u32_at[&t](tk: &t [byte], at: int) -> [] int {
+    return ((int_of(tk[at]) * 256 + int_of(tk[at + 1])) * 256 + int_of(tk[at + 2])) * 256 + int_of(tk[at + 3]);
+}
+
+// Where block `i` of a well-formed token starts (cancho-token docs/spec.md section 1): after the count, each block is a
+// payload (principal, scope, effects, expiry), the next key and a signature.
+fn block_start[&t](tk: &t [byte], i: int) -> [] int {
+    var at = 4;
+    var k = 0;
+    while k < i {
+        at = block_end(tk, at);
+        k = k + 1;
+    }
+    return at;
+}
+
+fn effects_at[&t](tk: &t [byte], at: int) -> [] int {
+    return at + 32 + 2 + u16_at(tk, at + 32) + 4;
+}
+
+fn block_end[&t](tk: &t [byte], at: int) -> [] int {
+    let ne = u32_at(tk, at + 32 + 2 + u16_at(tk, at + 32));
+    var p = effects_at(tk, at);
+    var k = 0;
+    while k < ne {
+        p = p + 3 + u16_at(tk, p + 1);
+        k = k + 1;
+    }
+    return p + 8 + 32 + 64;
+}
+
+// The token of `tk`'s first `k` blocks, into `out`: its length.
+fn prefix_of[&t, &o](tk: &t [byte], k: int, out: &!o [byte]) -> [] int {
+    let end = block_start(tk, k);
+    out[0] = byte_of(k / 16777216 % 256);
+    out[1] = byte_of(k / 65536 % 256);
+    out[2] = byte_of(k / 256 % 256);
+    out[3] = byte_of(k % 256);
+    var i = 4;
+    while i < end {
+        out[i] = tk[i];
+        i = i + 1;
+    }
+    return end;
+}
+
+// A key as cancho-os's record names one: `key:` and the first eight bytes, in hex, of the SHA-256 of its SSH wire form.
+fn key_name[&k, &o](key: &k [byte], out: &!o [byte]) -> [] int {
+    region r {
+        let wire = alloc_slice[r](51, byte_of(0));
+        wire[3] = byte_of(11);
+        let alg = "ssh-ed25519";
+        var i = 0;
+        while i < 11 {
+            wire[4 + i] = alg[i];
+            i = i + 1;
+        }
+        wire[18] = byte_of(32);
+        i = 0;
+        while i < 32 {
+            wire[19 + i] = key[i];
+            i = i + 1;
+        }
+        let digest = alloc_slice[r](32, byte_of(0));
+        crypto.sha256(wire, digest);
+        let word = "key:";
+        i = 0;
+        while i < 4 {
+            out[i] = word[i];
+            i = i + 1;
+        }
+        keys.hex(digest[0..8], out[4..20]);
+    }
+    return 20;
+}
+
+// The token `LENT.TXT` (`lent`) holds whose id starts with the sixteen hex digits `id16`, into `out`: its length, or 0
+// if it holds none. Lines that are not a token are passed over here; `malformed` counts them.
+fn find_token[&t, &i, &o](lent: &t [byte], id16: &i [byte], out: &!o [byte]) -> [] int {
+    var found = 0;
+    region r {
+        let id = alloc_slice[r](32, byte_of(0));
+        let idx = alloc_slice[r](64, byte_of(0));
+        var at = 0;
+        while at < len(lent) && found == 0 {
+            let e = line_end(lent, at);
+            var b = e;
+            while b > at && (int_of(lent[b - 1]) == 13 || int_of(lent[b - 1]) == 32) {
+                b = b - 1;
+            }
+            if b > at {
+                let n = keys.unhex(lent[at..b], out);
+                if n >= 4 && token.decode(out[0..n], 0, 255) {
+                    token.prefix_id(out[0..n], token.blocks(out[0..n]), id);
+                    keys.hex(id, idx);
+                    if bytes.equal(idx[0..16], id16) {
+                        found = n;
+                    }
+                }
+            }
+            at = e + 1;
+        }
+    }
+    return found;
+}
+
+// How many lines of `LENT.TXT` are not one well-formed token.
+fn malformed[&t](lent: &t [byte]) -> [] int {
+    var bad = 0;
+    region r {
+        let out = alloc_slice[r](most_token(), byte_of(0));
+        var at = 0;
+        while at < len(lent) {
+            let e = line_end(lent, at);
+            var b = e;
+            while b > at && (int_of(lent[b - 1]) == 13 || int_of(lent[b - 1]) == 32) {
+                b = b - 1;
+            }
+            if b > at {
+                let n = keys.unhex(lent[at..b], out);
+                if n < 4 || !token.decode(out[0..n], 0, 255) {
+                    bad = bad + 1;
+                }
+            }
+            at = e + 1;
+        }
+    }
+    return bad;
+}
+
+// The kinds that can do `action` (cancho-os docs/lending.md section 14, as its tests/checklent.py reads them), as bits
+// from kind 16; 0 for an action that changes no file.
+fn kinds_for[&a](action: &a [byte]) -> [] int {
+    if bytes.equal(action, "write") || bytes.equal(action, "put") || bytes.equal(action, "copy") {
+        return 2 + 4 + 16 + 32;
+    }
+    if bytes.equal(action, "append") {
+        return 2 + 4 + 32;
+    }
+    if bytes.equal(action, "remove") || bytes.equal(action, "mkdir") {
+        return 2 + 4;
+    }
+    if bytes.equal(action, "rename") {
+        return 2 + 4 + 64;
+    }
+    return 0;
+}
+
+// Does every block of `tk` permit kind `kind` on `name`?
+fn permits[&t, &n](tk: &t [byte], kind: int, name: &n [byte]) -> [] bool {
+    var yes = false;
+    region r {
+        let enc = alloc_slice[r](3 + len(name), byte_of(0));
+        enc[0] = byte_of(kind);
+        enc[1] = byte_of(len(name) / 256 % 256);
+        enc[2] = byte_of(len(name) % 256);
+        var i = 0;
+        while i < len(name) {
+            enc[3 + i] = name[i];
+            i = i + 1;
+        }
+        yes = len(name) < 65536 && !token.effect_denied(tk, enc, 0, 1);
+    }
+    return yes;
+}
+
+// Is `action` on `name` (and, for `rename`, `from`) lent by every block, by one kind that can do it?
+fn lends[&t, &a, &n, &m](tk: &t [byte], action: &a [byte], name: &n [byte], from: &m [byte]) -> [] bool {
+    let mask = kinds_for(action);
+    var bit = 1;
+    var kind = 16;
+    while kind < 23 {
+        if mask / bit % 2 == 1 && permits(tk, kind, name) && (!bytes.equal(action, "rename") || permits(tk, kind, from)) {
+            return true;
+        }
+        bit = bit * 2;
+        kind = kind + 1;
+    }
+    return false;
+}
+
+// ---- the answer ---------------------------------------------------------------------------------------------------
+
+fn link_open[&h, &b, &c](heap: &!h Heap, board: &b [byte], claim: &c [byte], holds: bool) -> [heap] json.Writer {
+    var w = json.writer(heap, 512);
+    w = json.begin_object(heap, w);
+    w = json.put_key(heap, w, "type");
+    w = json.put_string(heap, w, "link");
+    w = json.put_key(heap, w, "board");
+    w = text.put(heap, w, board);
+    w = json.put_key(heap, w, "claim");
+    w = json.put_string(heap, w, claim);
+    w = json.put_key(heap, w, "holds");
+    w = json.put_bool(heap, w, holds);
+    return w;
+}
+
+fn link_close[&h, &i, &y](heap: &!h Heap, io: &!i Io, w: json.Writer, holds: bool, why: &y [byte], c: Count) -> [heap, io_write] Count {
+    var v = w;
+    if !holds {
+        v = json.put_key(heap, v, "why");
+        v = text.put(heap, v, why);
+    }
+    var fails = c.fails;
+    if !holds {
+        fails = fails + 1;
+    }
+    let ok = out.close_line(heap, io, v);
+    return Count { links: c.links + 1, fails: fails, broken: c.broken || !ok };
+}
+
+// The `root` and `block` links of token `tk` (named `id16`) on board `board`.
+fn judge_token[&h, &i, &b, &k, &t, &d](heap: &!h Heap, io: &!i Io, board: &b [byte], owner: &k [byte], tk: &t [byte], id16: &d [byte], c: Count) -> [heap, io_write] Count {
+    var count = c;
+    let n = token.blocks(tk);
+    region r {
+        let upto = alloc_slice[r](len(tk), byte_of(0));
+        let before = alloc_slice[r](len(tk), byte_of(0));
+        let hexkey = alloc_slice[r](20, byte_of(0));
+        // the first block, signed by the owner
+        let p1 = prefix_of(tk, 1, upto);
+        let rooted = token.chain_ok(upto[0..p1], owner);
+        key_name(owner, hexkey);
+        var w = link_open(heap, board, "root", rooted);
+        w = json.put_key(heap, w, "token");
+        w = json.put_string(heap, w, id16);
+        w = json.put_key(heap, w, "key");
+        w = json.put_string(heap, w, hexkey);
+        count = link_close(heap, io, w, rooted, "its first block is not signed by --owner", count);
+        var good = rooted;
+        var i = 0;
+        while i < n {
+            let at = block_start(tk, i);
+            // the key that signed it: the owner's, then the one the block before names
+            if i > 0 {
+                let prev_end = at;
+                key_name(tk[prev_end - 96..prev_end - 64], hexkey);
+            }
+            var holds = good;
+            var said = "a block before it does not verify, so it is not judged";
+            var wide = buffer.empty(heap, 1);
+            if good {
+                let pi = prefix_of(tk, i + 1, upto);
+                if i > 0 && !token.chain_ok(upto[0..pi], owner) {
+                    holds = false;
+                    good = false;
+                    said = "its signature does not verify under the key the block before names";
+                } else if token.scope_denied(upto[0..pi], board) {
+                    holds = false;
+                    said = "its scope does not admit this board";
+                } else if i > 0 {
+                    let pb = prefix_of(tk, i, before);
+                    let ne = u32_at(tk, at + 32 + 2 + u16_at(tk, at + 32));
+                    var p = effects_at(tk, at);
+                    var k = 0;
+                    while k < ne && holds {
+                        let tl = u16_at(tk, p + 1);
+                        if token.effect_denied(before[0..pb], tk, p, 1) {
+                            holds = false;
+                            said = "it names an effect the blocks before it do not permit: ";
+                            wide = buffer.push_nat(heap, wide, int_of(tk[p]));
+                            wide = buffer.push(heap, wide, byte_of(':'));
+                            wide = buffer.append(heap, wide, tk[p + 3..p + 3 + tl]);
+                        }
+                        p = p + 3 + tl;
+                        k = k + 1;
+                    }
+                }
+            }
+            var w2 = link_open(heap, board, "block", holds);
+            w2 = json.put_key(heap, w2, "token");
+            w2 = json.put_string(heap, w2, id16);
+            w2 = json.put_key(heap, w2, "block");
+            w2 = json.put_int(heap, w2, i);
+            w2 = json.put_key(heap, w2, "key");
+            w2 = json.put_string(heap, w2, hexkey);
+            var full = buffer.empty(heap, 128);
+            full = buffer.append(heap, full, said);
+            borrow wide as &wb in {
+                full = buffer.append(heap, full, buffer.bytes(wb));
+            }
+            borrow full as &fb in {
+                count = link_close(heap, io, w2, holds, buffer.bytes(fb), count);
+            }
+            buffer.drop(heap, full);
+            buffer.drop(heap, wide);
+            i = i + 1;
+        }
+    }
+    return count;
+}
+
+// Is `name` one of the lines of `list`?
+fn listed[&l, &n](list: &l [byte], name: &n [byte]) -> [] bool {
+    var at = 0;
+    while at < len(list) {
+        let e = line_end(list, at);
+        if bytes.equal(list[at..e], name) {
+            return true;
+        }
+        at = e + 1;
+    }
+    return false;
+}
+
+// The links of one board, `name` and `dir` (docs/token.md 8.3), with `log` and `lent` its files.
+fn judge_board[&h, &i, &f, &k, &b, &d, &l, &t](heap: &!h Heap, io: &!i Io, fs: &f Fs(""), owner: &k [byte], name: &b [byte], dir: &d [byte], log: &l [byte], lent: &t [byte], c: Count) -> [heap, io_write, fs_read(""), dir_read, file_read] Count {
+    var count = c;
+    var names = buffer.empty(heap, 256);
+    var judged = buffer.empty(heap, 256);
+    region r {
+        // the record follows
+        let lines = alloc_slice[r](1, 0);
+        let first = record_breaks(log, lines);
+        var w = link_open(heap, name, "record", first == 0);
+        w = json.put_key(heap, w, "lines");
+        w = json.put_int(heap, w, lines[0]);
+        if first != 0 {
+            w = json.put_key(heap, w, "line");
+            w = json.put_int(heap, w, first);
+        }
+        count = link_close(heap, io, w, first == 0, "a line does not follow from the one before: changed, removed, cut short or out of order", count);
+        // each line a lent key made that changed a file
+        let tk = alloc_slice[r](most_token(), byte_of(0));
+        let holder = alloc_slice[r](20, byte_of(0));
+        var at = 0;
+        var n = 0;
+        while at < len(log) {
+            let e = line_end(log, at);
+            let line = log[at..e];
+            n = n + 1;
+            let tf = field_of(line, 11);
+            if field_count(line) == 13 && len(tf) == 22 && bytes.equal(tf[0..6], "token:") && kinds_for(field_of(line, 4)) != 0 {
+                let id16 = tf[6..22];
+                let who = field_of(line, 2);
+                let action = field_of(line, 4);
+                let target = field_of(line, 5);
+                let tn = find_token(lent, id16, tk);
+                var holds = tn > 0;
+                var said = "LENT.TXT holds no token with that id";
+                if holds {
+                    key_name(tk[token.last_next_key(tk[0..tn])..token.last_next_key(tk[0..tn]) + 32], holder);
+                    if !bytes.equal(holder, who) {
+                        holds = false;
+                        said = "the line's key is not the one the token was lent to";
+                    } else if !lends(tk[0..tn], action, target, field_of(line, 6)) {
+                        holds = false;
+                        said = "a block of the token does not lend that";
+                    }
+                }
+                var w2 = link_open(heap, name, "line", holds);
+                w2 = json.put_key(heap, w2, "line");
+                w2 = json.put_int(heap, w2, n);
+                w2 = json.put_key(heap, w2, "key");
+                w2 = text.put(heap, w2, who);
+                w2 = json.put_key(heap, w2, "action");
+                w2 = text.put(heap, w2, action);
+                w2 = json.put_key(heap, w2, "path");
+                w2 = text.put(heap, w2, target);
+                w2 = json.put_key(heap, w2, "token");
+                w2 = text.put(heap, w2, id16);
+                count = link_close(heap, io, w2, holds, said, count);
+                var known = false;
+                borrow names as &nb in {
+                    known = listed(buffer.bytes(nb), target);
+                }
+                if !known {
+                    names = buffer.append(heap, names, target);
+                    names = buffer.push(heap, names, byte_of(10));
+                }
+                var seen = true;
+                borrow judged as &jb in {
+                    seen = listed(buffer.bytes(jb), id16);
+                }
+                if tn > 0 && !seen {
+                    judged = buffer.append(heap, judged, id16);
+                    judged = buffer.push(heap, judged, byte_of(10));
+                    count = judge_token(heap, io, name, owner, tk[0..tn], id16, count);
+                }
+            }
+            at = e + 1;
+        }
+    }
+    // each file a lent key changed, against the last line that wrote it
+    borrow names as &nb in {
+        let list = buffer.bytes(nb);
+        var at = 0;
+        while at < len(list) {
+            let e = line_end(list, at);
+            count = judge_file(heap, io, fs, name, dir, log, list[at..e], count);
+            at = e + 1;
+        }
+    }
+    buffer.drop(heap, names);
+    buffer.drop(heap, judged);
+    return count;
+}
+
+// The `file` link of `target`: the last line of `log` that changed it, if that wrote it, and the file in `dir`.
+fn judge_file[&h, &i, &f, &b, &d, &l, &n](heap: &!h Heap, io: &!i Io, fs: &f Fs(""), board: &b [byte], dir: &d [byte], log: &l [byte], target: &n [byte], c: Count) -> [heap, io_write, fs_read(""), dir_read, file_read] Count {
+    var last = 0;
+    var wrote = false;
+    var at = 0;
+    var n = 0;
+    while at < len(log) {
+        let e = line_end(log, at);
+        let line = log[at..e];
+        n = n + 1;
+        if field_count(line) >= 11 && bytes.equal(field_of(line, 5), target) {
+            let action = field_of(line, 4);
+            if bytes.equal(action, "write") || bytes.equal(action, "copy") || bytes.equal(action, "put") || bytes.equal(action, "install") || bytes.equal(action, "try") || bytes.equal(action, "kept") {
+                last = n;
+                wrote = true;
+            } else if bytes.equal(action, "append") || bytes.equal(action, "remove") || bytes.equal(action, "rename") {
+                last = n;
+                wrote = false;
+            }
+        }
+        at = e + 1;
+    }
+    if !wrote {
+        return c;
+    }
+    // the line, again, for what it says the file is
+    var said = "";
+    at = 0;
+    n = 0;
+    var want = log[0..0];
+    while at < len(log) {
+        let e = line_end(log, at);
+        n = n + 1;
+        if n == last {
+            want = field_of(log[at..e], 9);
+        }
+        at = e + 1;
+    }
+    var holds = is_hex(want, 64);
+    if !holds {
+        said = "the line that wrote it does not say what it wrote";
+    }
+    let outside = len(target) == 0 || int_of(target[0]) == 47 || has_dotdot(target);
+    if holds && outside {
+        holds = false;
+        said = "the record names a path outside the board's copy";
+    }
+    var count = c;
+    region r {
+        let hex = alloc_slice[r](64, byte_of(0));
+        if holds {
+            let path = alloc_slice[r](len(dir) + 1 + len(target), byte_of(0));
+            var i = 0;
+            while i < len(dir) {
+                path[i] = dir[i];
+                i = i + 1;
+            }
+            path[len(dir)] = byte_of(47);
+            i = 0;
+            while i < len(target) {
+                path[len(dir) + 1 + i] = target[i];
+                i = i + 1;
+            }
+            if sha_of_file(fs, path, hex) != 0 {
+                holds = false;
+                said = "it is not in the board's copy";
+            } else if !bytes.equal(hex, want) {
+                holds = false;
+                said = "it is not what the line that wrote it says";
+            }
+        }
+        var w = link_open(heap, board, "file", holds);
+        w = json.put_key(heap, w, "path");
+        w = text.put(heap, w, target);
+        w = json.put_key(heap, w, "line");
+        w = json.put_int(heap, w, last);
+        count = link_close(heap, io, w, holds, said, count);
+    }
+    return count;
+}
+
+fn has_dotdot[&p](p: &p [byte]) -> [] bool {
+    var at = 0;
+    while at < len(p) {
+        var e = at;
+        while e < len(p) && int_of(p[e]) != 47 {
+            e = e + 1;
+        }
+        if e - at == 2 && int_of(p[at]) == 46 && int_of(p[at + 1]) == 46 {
+            return true;
+        }
+        at = e + 1;
+    }
+    return false;
+}
+
+// ---- the op -------------------------------------------------------------------------------------------------------
+
+// A BOARD operand, `key:HEX16:DIR`: where its directory starts, or -1.
+pub fn dir_at[&t](board: &t [byte]) -> [] int {
+    if len(board) < 22 || !bytes.equal(board[0..4], "key:") || !is_hex(board[4..20], 16) || int_of(board[20]) != 58 {
+        return 0 - 1;
+    }
+    return 21;
+}
+
+// The board's two files, read; then its links. An errno of either file is said as the catalogue says it, and the
+// board is then not judged.
+pub fn board[&h, &i, &f, &k, &t](heap: &!h Heap, io: &!i Io, fs: &f Fs(""), owner: &k [byte], operand: &t [byte], extra: &static [byte], errs: fail.Errors, c: Count) -> [heap, io_write, fs_read(""), dir_read, file_read] (fail.Errors, Count) {
+    var e = errs;
+    var count = c;
+    let name = operand[0..20];
+    let dir = operand[21..len(operand)];
+    var log_name = buffer.empty(heap, len(dir) + 9);
+    log_name = buffer.append(heap, log_name, dir);
+    log_name = buffer.append(heap, log_name, "/LOG.TXT");
+    var lent_name = buffer.empty(heap, len(dir) + 10);
+    lent_name = buffer.append(heap, lent_name, dir);
+    lent_name = buffer.append(heap, lent_name, "/LENT.TXT");
+    var log = buffer.empty(heap, 1);
+    var lent = buffer.empty(heap, 1);
+    var errno = 0;
+    borrow log_name as &ln in {
+        buffer.drop(heap, log);
+        let (b, x) = read_whole(heap, fs, buffer.bytes(ln));
+        log = b;
+        errno = x;
+        if errno != 0 {
+            e = fail.io_error(heap, e, errno, false, buffer.bytes(ln));
+        }
+    }
+    if errno == 0 {
+        borrow lent_name as &tn in {
+            buffer.drop(heap, lent);
+            let (b, x) = read_whole(heap, fs, buffer.bytes(tn));
+            lent = b;
+            errno = x;
+            if errno != 0 {
+                e = fail.io_error(heap, e, errno, false, buffer.bytes(tn));
+            }
+        }
+    }
+    if errno == 0 {
+        borrow lent as &tb in {
+            let bad = malformed(buffer.bytes(tb));
+            if bad > 0 {
+                var w = fail.open_in(heap, extra, "token.malformed", "a line of LENT.TXT is not one well-formed token", "copy LENT.TXT off the board whole, as the board wrote it");
+                w = fail.no_repair(heap, w);
+                w = fail.detail_open(heap, w);
+                w = json.put_key(heap, w, "board");
+                w = text.put(heap, w, name);
+                w = json.put_key(heap, w, "lines");
+                w = json.put_int(heap, w, bad);
+                e = fail.add(heap, e, w);
+            }
+            borrow log as &lb in {
+                count = judge_board(heap, io, fs, owner, name, dir, buffer.bytes(lb), buffer.bytes(tb), count);
+            }
+        }
+    }
+    buffer.drop(heap, log);
+    buffer.drop(heap, lent);
+    buffer.drop(heap, log_name);
+    buffer.drop(heap, lent_name);
+    return (e, count);
+}

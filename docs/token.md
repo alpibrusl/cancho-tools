@@ -1,6 +1,6 @@
 # `token`: make a capability token, with nothing but the seed
 
-> **Status, 2026-12-12: `--op append` built; `--op check` designed (§8), its code to follow.** Each design was written
+> **Status, 2026-12-12: `--op append` and `--op check` built.** Each design was written
 > first (cancho `CONTRIBUTING.md`, "How a slice is done") and the code followed; §9 says what the build changed. A
 > claim below is either **measured** (and says where), **read** (and names the file), or marked **open**.
 
@@ -127,7 +127,7 @@ that believes the board is not one.
 ### 8.1 The command
 
 ```
-token --op check --owner KEY [--root DIR] BOARD...
+token --op check --owner KEY BOARD...
 ```
 
 * `--owner KEY`: the owner's public key, as `--to` takes one: the root every chain must start at (cancho-os's image key,
@@ -135,7 +135,7 @@ token --op check --owner KEY [--root DIR] BOARD...
 * `BOARD`: `key:HEX16:DIR`, a board's name as its `lend` says it (`key:` and sixteen hex digits, its host key's) and a
   directory holding what was copied off that board: `LOG.TXT`, `LENT.TXT`, and every file the record says a lent key
   changed, at the path the record names. One or more.
-* `--root DIR`: as every tool's, the directory the `DIR`s are under (default: the working directory).
+* The `DIR`s are opened as given. A name the record gives is refused if it starts with `/` or has a `..`.
 
 ### 8.2 What it reads
 
@@ -156,14 +156,15 @@ One record a link, then the `end` record. A link is one of:
 
 | `claim` | holds when |
 |---|---|
-| `record` | every line of the board's `LOG.TXT` follows from the one before (its chain, and its number); one a board |
+| `record` | every line of the board's `LOG.TXT` follows from the one before (its chain, and its number), and the last is finished; one a board |
 | `line` | a line a lent key made that changed a file: `LENT.TXT` holds the token it names; the token's holder (its last block's `next_key`, named as the record names a key) is the line's key; and for some kind of its action, every block permits that kind on the line's name (`rename`: both names) |
 | `file` | the file at the name the last line that wrote it names is, in `DIR`, what that line says (its SHA-256) |
 | `block` | block `i` of a token a `line` named: its signature verifies under the key the chain expects (`--owner` for the first, then each block's `next_key`), its scope admits the board, and every effect it names is permitted by the blocks before it |
 | `root` | the token's first block is signed by `--owner` |
 
 Each record has `board`, `claim`, `holds` (true or false) and what it is about (`line`, `path`, `key`, `token`,
-`block`); one that does not hold has `why`. A `line` names the `token` whose `block` and `root` records follow, once a
+`block`); one that does not hold has `why`. A key is named as the record names one: `key:` and the first eight bytes,
+in hex, of the SHA-256 of its SSH wire form. A `line` names the `token` whose `block` and `root` records follow, once a
 token. A block after one whose signature fails is not judged, and says so.
 
 Not judged, and said in the design rather than guessed at: **times** (a record line carries the board's uptime, not the
@@ -186,7 +187,7 @@ input.
 
 ### 8.6 How it is tested
 
-* **Python is the oracle**: `tests/conformance/test_token.py` writes records and `LENT.TXT` as cancho-os does (each
+* **Python is the oracle**: `tests/conformance/test_token_check.py` writes records and `LENT.TXT` as cancho-os does (each
   line chained with `hashlib`, each token signed with `cryptography`), and holds every answer to what was written by
   hand: a chain that holds; a block widened after signing (its signature then wrong); a block wider than the one before,
   signed (the signature right, the width not); a line whose key is not the token's holder; a line changed after it was
@@ -210,3 +211,23 @@ input.
   was refused by `append` anyway, so the tool's own earlier check is kept for what it adds, a refusal before the seed
   is read, which a test now says.
 * `token.cho` and `keys.cho` are 395 and 409 lines.
+
+### 9.1 `--op check` (built 2026-12-12)
+
+* **The authority is §8.5's** (measured): `args, dir_read, err_write, file_read, fs_read(""), heap, io_read,
+  io_write`, the `[token]` row exactly.
+* **A widened block in `LENT.TXT` fails at the line, not at the block.** A token's id is the hash of its bytes, so a
+  record that names the token as it was signed names none `LENT.TXT` holds. A block fails at its signature only when the
+  record names the changed token, as a board that lied would write it; `test_a_block_changed_after_it_was_signed...`
+  writes such a record.
+* **The chain has no key**, so whoever drops a line can chain the rest again; the line numbers are what then fail. A
+  mutant that skipped the number check survived until a test numbered a line out of turn.
+* **A record cut short** (its last line with no newline) fails at that line; a mutant that took it survived until a
+  test cut one.
+* **A name that climbs out of the copy** (`WORK/OUT/../../../ESCAPE.TXT`, which `WORK/OUT/*` matches as a pattern) is
+  a `file` that fails and is never opened.
+* **Tests** (measured, `tests/conformance/test_token_check.py`): 18. **Mutants**: 65 of 65 killed, 24 of them the
+  check's. One was equivalent and was replaced: judging block `i` against blocks `0..i` instead of `0..i-1` changes
+  nothing, since a block always permits its own effects; it is now "against the first block only", which a three-block
+  token kills.
+* `check.cho` is 842 lines; `token.cho` 498.

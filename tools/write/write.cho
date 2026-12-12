@@ -431,9 +431,10 @@ fn beneath[&h, &g, &p, &f, &r, &s, &c, &a](heap: &!h Heap, args: &g Args, parsed
     }
     match place.parent(fs, root, shown, full) {
         DirOpened::Failed(reason) => {
-            if reason == 2 && making && dry {
+            if reason == 2 && making && dry && (len(root) == 0 || root_is_there(fs, root)) {
                 // A dry run of --create --parents beneath a directory that is not there yet: nothing is made, and the
-                // plan is the file's creation, with the whole content as what is added.
+                // plan is the file's creation, with the whole content as what is added. A missing root is not this
+                // case: --parents never makes the root, so the real write refuses it and so does the dry run.
                 let (lines, truncated) = diff.hunks(heap, "", content, cli.nat(args, parsed, table, "max-diff-lines"));
                 return (e, Outcome { changed: false, created: true, planned: true, bytes: len(content), diff_truncated: truncated }, buffer.empty(heap, 1), lines);
             }
@@ -693,4 +694,17 @@ fn main(world: World) -> [] int {
     release(fs);
     release(io);
     return status;
+}
+
+fn root_is_there[&f, &r](fs: &f Fs(""), root: &r [byte]) -> [fs_read(""), dir_read] bool {
+    match open_dir(fs, root) {
+        DirOpened::Ok(opened) => {
+            var dir = opened;
+            dir_close(dir);
+            return true;
+        }
+        DirOpened::Failed(reason) => {
+            return false;
+        }
+    }
 }

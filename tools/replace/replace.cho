@@ -1,4 +1,4 @@
-edition 6;
+edition 9;
 
 // `replace` -- replace exact text in a file, atomically, only when it
 // occurs as often as the caller says.
@@ -177,7 +177,8 @@ fn apply[&h, &g, &p, &f, &s](heap: &!h Heap, args: &g Args, parsed: &p cli.Parse
                         borrow next as &a in {
                             let temp = atomic.temp_path(heap, name, buffer.bytes(a));
                             borrow temp as &t in {
-                                let (errno2, step2) = atomic.replace(dir, name, buffer.bytes(t), content);
+                                // The temporary is made with the mode the file has now, so the replacement keeps it.
+                                let (errno2, step2) = atomic.replace_keeping(dir, name, buffer.bytes(t), content, atomic.mode_of(dir, name));
                                 failed_errno = errno2;
                                 step = step2;
                             }
@@ -439,12 +440,14 @@ fn run[&h, &g, &f, &i](heap: &!h Heap, args: &g Args, fs: &f Fs(""), io: &!i Io)
 }
 
 fn main(world: World) -> [] int {
-    let Split { io, ffi, fs, heap, args, net, clock, signals } = split(world);
-    // No foreign code, no network, no clock, no signals.
+    let Split { io, ffi, fs, heap, args, net, clock, signals, exec, tty } = split(world);
+    // No foreign code, no network, no clock, no signals, no programs, no terminal.
     release(ffi);
     release(net);
     release(clock);
     release(signals);
+    release(exec);
+    release(tty);
     var status = 0;
     borrow mut heap as &!h in {
         borrow args as &g in {

@@ -382,7 +382,11 @@ pub fn skill[&h](heap: &!h Heap, tool: Tool, built: Built) -> [heap] buffer.Buff
         b = md(heap, b, tool.schema);
         b = md(heap, b, "`: `{ok, command, schema, data, error, errors, meta}`. `ok` is false exactly when `errors` is non-empty; `error` is the first.\n");
     }
-    b = md(heap, b, "\nAn error is `{code, rule, message, hint, repair, detail}`. Match on `rule`, not on `message`. When `repair` is `{\"kind\":\"retry\",\"argv\":[...]}` the argv can be run as it stands; it never widens what the tool may touch.\n\n`--format text` is for a person and is lossy; do not parse it.\n\n## Flags\n\n");
+    b = md(heap, b, "\nAn error is `{code, rule, message, hint, repair, detail}`. Match on `rule`, not on `message`. When `repair` is `{\"kind\":\"retry\",\"argv\":[...]}` the argv can be run as it stands; it never widens what the tool may touch.\n\n");
+    if cli.index_of(tool.flags, "format") >= 0 {
+        b = md(heap, b, "`--format text` is for a person and is lossy; do not parse it.\n\n");
+    }
+    b = md(heap, b, "## Flags\n\n");
     var i = 0;
     var at = 0;
     let flag_count = cli.entries(tool.flags);

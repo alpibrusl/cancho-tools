@@ -379,6 +379,9 @@ fn body[&h, &g, &p, &f, &i](heap: &!h Heap, args: &g Args, parsed: &p cli.Parsed
         if a < 0 {
             e = flag_problem(heap, e, "args.bad-value", "--bytes wants A:B or A:, 0-based, with B at least A", "--bytes 0:4096", "--bytes");
         }
+        if cli.nat(args, parsed, table, "max-bytes") == 0 {
+            e = flag_problem(heap, e, "args.bad-value", "--max-bytes 0 with --bytes would answer a cursor that never moves", "give --max-bytes at least 1", "--max-bytes");
+        }
     } else {
         let (a, b) = range(cli.text(args, parsed, table, "lines"), true);
         if a < 0 {

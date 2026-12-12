@@ -350,7 +350,7 @@ fn report[&h, &m](heap: &!h Heap, m: &m map.Map[int], c: Count, top: int) -> [he
     unbox_slice(heap, order);
     w = json.end_array(heap, w);
     w = json.put_key(heap, w, "truncated");
-    w = json.put_bool(heap, w, shown < n);
+    w = json.put_bool(heap, w, shown < n || c.full);
     w = json.end_object(heap, w);
     return (json.finish(w), plain);
 }

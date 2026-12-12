@@ -1,4 +1,4 @@
-edition 7;
+edition 9;
 
 module toolbox.atomic;
 
@@ -173,13 +173,10 @@ fn write_all[&f, &d](file: &!f File, data: &d [byte]) -> [file_write] int {
     return 0;
 }
 
-// Replace `name` beneath `dir` with `data` atomically, through `temp`. Answers 0, or the
-// errno of the step that failed and which step it was (1 create the
-// temporary, 2 write it, 3 sync it, 4 rename it). A temporary that exists
-// already is stale -- the caller holds the lock, so no live writer owns it
-// -- and is removed once before giving up.
+// `replace` keeps the mode of the file it replaces: `mode_of` reads it with `dir_mode`, and `replace_keeping`
+// makes the temporary with that mode. `replace` and `create` keep the default mode (0666 before the umask).
 pub fn replace[&f, &p, &t, &d](dir: &f Dir, name: &p [byte], temp: &t [byte], data: &d [byte]) -> [dir_write, file_write] (int, int) {
-    return install(dir, name, temp, data, false);
+    return install(dir, name, temp, data, false, 438);
 }
 
 // The same for a name that must not exist: the last step is `dir_rename_new`, so a file made at `name`
@@ -188,7 +185,7 @@ pub fn replace[&f, &p, &t, &d](dir: &f Dir, name: &p [byte], temp: &t [byte], da
 // (NFS, ntfs-3g, ExFAT), `EOPNOTSUPP` (95, Linux) / `ENOTSUP` (45, macOS); the temporary is removed
 // in every case and `name` is as it was. There is no fallback to a replacing rename.
 pub fn create[&f, &p, &t, &d](dir: &f Dir, name: &p [byte], temp: &t [byte], data: &d [byte]) -> [dir_write, file_write] (int, int) {
-    return install(dir, name, temp, data, true);
+    return install(dir, name, temp, data, true, 438);
 }
 
 // Whether a step-4 errno of `create` says the filesystem cannot refuse a taken name atomically.
@@ -196,14 +193,14 @@ pub fn rename_unsupported(errno: int) -> [] bool {
     return errno == 95 || errno == 45;
 }
 
-fn install[&f, &p, &t, &d](dir: &f Dir, name: &p [byte], temp: &t [byte], data: &d [byte], fresh: bool) -> [dir_write, file_write] (int, int) {
+fn install[&f, &p, &t, &d](dir: &f Dir, name: &p [byte], temp: &t [byte], data: &d [byte], fresh: bool, mode: int) -> [dir_write, file_write] (int, int) {
     var opened_ok = false;
     var errno = 0;
     var step = 0;
     var attempts = 0;
     while !opened_ok && attempts < 2 {
         attempts = attempts + 1;
-        match dir_open_new(dir, temp) {
+        match dir_open_new_mode(dir, temp, mode) {
             Opened::Failed(reason) => {
                 errno = reason;
                 step = 1;
@@ -440,4 +437,21 @@ pub fn replaced[&h, &t, &o, &n](heap: &!h Heap, text: &t [byte], old: &o [byte],
         }
     }
     return out;
+}
+
+// The same as `replace`, but the temporary is made with `mode`, so the replaced file keeps the permission bits it had.
+pub fn replace_keeping[&f, &p, &t, &d](dir: &f Dir, name: &p [byte], temp: &t [byte], data: &d [byte], mode: int) -> [dir_write, file_write] (int, int) {
+    return install(dir, name, temp, data, false, mode);
+}
+
+// The permission bits of the file `name` beneath `dir`. A file that cannot be read answers 0666, the default.
+pub fn mode_of[&f, &p](dir: &f Dir, name: &p [byte]) -> [dir_read] int {
+    match dir_mode(dir, name) {
+        Done::Ok(n) => {
+            return n;
+        }
+        Done::Failed(reason) => {
+            return 438;
+        }
+    }
 }

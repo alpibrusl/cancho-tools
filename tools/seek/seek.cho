@@ -614,6 +614,9 @@ fn body[&h, &g, &p, &f, &i](heap: &!h Heap, args: &g Args, parsed: &p cli.Parsed
         w = json.put_int(heap, w, cli.operand_count(parsed));
         e = fail.add(heap, e, w);
     }
+    if cli.operand_count(parsed) > 0 && index_of_byte(cli.operand(args, parsed, 0), byte_of(10)) >= 0 {
+        e = fail.simple(heap, e, "args.bad-value", "the PATTERN holds a newline, and seek searches one line at a time, so it could never match", "search for one line of the snippet instead, for example the first line of it, as its own PATTERN", "", "");
+    }
     borrow e as &er in {
         t = sync(heap, io, er, t, text_mode);
     }

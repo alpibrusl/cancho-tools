@@ -58,7 +58,7 @@ fn flag_table() -> [] &static [byte] {
 }
 
 fn tool() -> [] describe.Tool {
-    return describe.Tool { name: "run", version: "0.1.0", summary: "Start one program from the deployer's programs directory with exact arguments, no shell, a fixed environment, a deadline and an output cap; answers its exit status and output. Opt-in: it can run whatever the directory holds, and it does not sandbox it.", usage: "run [--root DIR] [--timeout-ms N] [--max-output N] [--stdin] [--max-stdin N] [--format json|text] -- PROGRAM [ARG...]", output: "document", schema: "run.v1", flags: flag_table(), operands: "PROGRAM|name|1|1|a program name in the programs directory, never a path;ARG...|text|0||the program's arguments, passed byte for byte", rules: "args.unknown-flag;args.missing-value;args.bad-value;args.unexpected-value;args.duplicate-flag;args.missing-operand;path.empty;path.dotdot;path.absolute;path.outside-root;path.too-long;path.symlink;io.not-found;io.not-a-directory;io.permission-denied;limit.input-too-large;run.program-name;run.program-not-found;run.spawn-failed;limit.timeout;limit.output-too-large", extra_rules: extra(), limits: "timeout-ms|30000|600000;max-output|1048576|67108864;max-stdin|1048576|67108864", reversibility: "irreversible-consequential", stdin: "with --stdin", guarantees: "bounded_memory" };
+    return describe.Tool { name: "run", version: "0.1.0", summary: "Start one program from the deployer's programs directory with exact arguments, no shell, a fixed environment, a deadline and an output cap; answers its exit status and output. Opt-in: it can run whatever the directory holds, and it does not sandbox it.", usage: "run [--root DIR] [--timeout-ms N] [--max-output N] [--stdin] [--max-stdin N] [--format json|text] -- PROGRAM [ARG...]", output: "document", schema: "run.v1", flags: flag_table(), operands: "PROGRAM|name|1|1|a program name in the programs directory, never a path;ARG...|text|0||the program's arguments, passed byte for byte", rules: "args.unknown-flag;args.missing-value;args.bad-value;args.unexpected-value;args.duplicate-flag;args.conflict;args.missing-operand;path.empty;path.dotdot;path.absolute;path.outside-root;path.too-long;path.symlink;io.not-found;io.not-a-directory;io.permission-denied;limit.input-too-large;run.program-name;run.program-not-found;run.spawn-failed;limit.timeout;limit.output-too-large", extra_rules: extra(), limits: "timeout-ms|30000|600000;max-output|1048576|67108864;max-stdin|1048576|67108864", reversibility: "irreversible-consequential", stdin: "with --stdin", guarantees: "bounded_memory" };
 }
 
 fn built() -> [] describe.Built {
@@ -386,9 +386,15 @@ fn run[&h, &g, &f, &x, &c, &i](heap: &!h Heap, args: &g Args, fs: &f Fs(""), exe
         return describe.answer(heap, io, which, tool(), built());
     }
     let (parsed, e) = cli.parse(heap, args, flag_table(), fail.empty_in(heap, extra()));
+    var errs = e;
     var status = 0;
     borrow parsed as &p in {
-        status = body(heap, args, p, fs, exec, clock, io, e);
+        // --max-stdin bounds the standard input that --stdin passes: without --stdin it does nothing, so it is refused
+        // here, before the program is started or any input is read.
+        if cli.has(p, flag_table(), "max-stdin") && !cli.has(p, flag_table(), "stdin") {
+            errs = flag_problem(heap, errs, "args.conflict", "--max-stdin bounds the standard input that --stdin passes, and --stdin was not given", "give --stdin to pass standard input to the program, or leave out --max-stdin", "--max-stdin");
+        }
+        status = body(heap, args, p, fs, exec, clock, io, errs);
     }
     cli.drop(heap, parsed);
     return status;

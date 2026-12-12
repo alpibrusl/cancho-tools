@@ -687,3 +687,40 @@ pub fn test_a_256_byte_name_that_splits_at_155_is_written_and_read_back[&h](heap
     buffer.drop(heap, name);
     return 0;
 }
+
+pub fn test_an_empty_pax_path_keeps_the_ustar_name[&h](heap: &!h Heap) -> [heap] int {
+    var t = special(heap, buffer.empty(heap, 2048), 'x', "8 path=\n");
+    let (t1, why) = tar.header(heap, t, "f.txt", 6, false, 420);
+    t = tar.body_of(heap, t1, "hello\n");
+    t = tar.finish(heap, t);
+    borrow t as &d in {
+        let e = tar.parse(heap, buffer.bytes(d), 100);
+        borrow e as &r in {
+            test.assert_eq(tar.failure(r), 0);
+            test.assert_eq(tar.count(r), 1);
+            test.assert(bytes.equal(tar.name(r, 0), "f.txt"));
+        }
+        tar.drop(heap, e);
+    }
+    buffer.drop(heap, t);
+    return 0;
+}
+
+pub fn test_an_empty_pax_path_keeps_the_name_in_the_scanner[&h](heap: &!h Heap) -> [heap] int {
+    var t = special(heap, buffer.empty(heap, 2048), 'x', "8 path=\n");
+    let (t1, why) = tar.header(heap, t, "f.txt", 6, false, 420);
+    t = tar.body_of(heap, t1, "hello\n");
+    t = tar.finish(heap, t);
+    borrow t as &d in {
+        let sc = tar.scan_open(heap, 100);
+        let (next, found) = tar.scan_feed(heap, sc, buffer.bytes(d), tar.entries_empty(heap));
+        borrow found as &fr in {
+            test.assert_eq(tar.count(fr), 1);
+            test.assert(bytes.equal(tar.name(fr, 0), "f.txt"));
+        }
+        tar.drop(heap, found);
+        tar.scan_drop(heap, next);
+    }
+    buffer.drop(heap, t);
+    return 0;
+}

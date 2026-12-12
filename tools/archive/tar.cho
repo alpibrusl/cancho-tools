@@ -231,6 +231,9 @@ fn round_up(n: int) -> [] int {
 // Whether `name` is a name `extract` must refuse: absolute, holding a NUL, or with a `..`
 // component. (`.` and empty components are dropped by `normalised`, not refused.)
 pub fn unsafe_name[&n](name: &n [byte]) -> [] bool {
+    if len(name) > 4096 {
+        return true;
+    }
     if len(name) > 0 && int_of(name[0]) == '/' {
         return true;
     }

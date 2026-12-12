@@ -301,6 +301,7 @@
     "p_trailer",
     "parent_of",
     "parse_nat",
+    "pax_sound",
     "pax_value",
     "ph_collect",
     "ph_end",
@@ -394,5 +395,5 @@
     "xround",
     "xxh64"
   ],
-  "functions": 596
+  "functions": 597
 }

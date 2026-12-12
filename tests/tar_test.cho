@@ -687,3 +687,17 @@ pub fn test_a_256_byte_name_that_splits_at_155_is_written_and_read_back[&h](heap
     buffer.drop(heap, name);
     return 0;
 }
+
+pub fn test_a_pax_record_without_its_newline_is_refused[&h](heap: &!h Heap) -> [heap] int {
+    // A pax header whose one record is `12 path=abcd`, with no newline: the last byte is not one.
+    var t = buffer.empty(heap, 2048);
+    t = special(heap, t, 'x', "12 path=abcd");
+    let (t1, why) = tar.header(heap, t, "f", 3, false, 420);
+    t = tar.body_of(heap, t1, "abc");
+    t = tar.finish(heap, t);
+    borrow t as &d in {
+        test.assert_eq(failure_of(heap, buffer.bytes(d)), 3);
+    }
+    buffer.drop(heap, t);
+    return 0;
+}

@@ -407,6 +407,9 @@ pub fn parse[&h, &d](heap: &!h Heap, data: &d [byte], most: int) -> [heap] Entri
                 if size > len(data) || body_at + (advance - 512) > len(data) {
                     e = fail(e, 1, at);
                     going = false;
+                } else if flag == 'x' && !pax_sound(data, body_at, size) {
+                    e = fail(e, 3, at);
+                    going = false;
                 } else if flag == 'x' {
                     let (path_from, path_to) = pax_value(data, body_at, size, "path");
                     if path_from >= 0 {
@@ -691,6 +694,10 @@ fn collected[&h, &y, &s](heap: &!h Heap, st: &!y [int], side: &s buffer.Buffer, 
     var p = pending;
     let size = st[c_declared()];
     let data = buffer.bytes(side);
+    if st[c_flag()] == 'x' && !pax_sound(data, 0, size) {
+        stop(st, 3);
+        return p;
+    }
     if st[c_flag()] == 'x' {
         let (path_from, path_to) = pax_value(data, 0, size, "path");
         if path_from >= 0 {
@@ -1035,4 +1042,25 @@ pub fn finish[&h](heap: &!h Heap, out: buffer.Buffer) -> [heap] buffer.Buffer {
         used = buffer.size(r);
     }
     return pad_to(heap, o, used + 1024, used);
+}
+
+fn pax_sound[&d](data: &d [byte], at: int, size: int) -> [] bool {
+    var p = at;
+    let end = at + size;
+    while p < end {
+        var length = 0;
+        var q = p;
+        while q < end && int_of(data[q]) >= '0' && int_of(data[q]) <= '9' && length < 100000000 {
+            length = length * 10 + (int_of(data[q]) - '0');
+            q = q + 1;
+        }
+        if q >= end || int_of(data[q]) != ' ' || length < q - p + 2 || p + length > end {
+            return false;
+        }
+        if int_of(data[p + length - 1]) != '\n' {
+            return false;
+        }
+        p = p + length;
+    }
+    return true;
 }

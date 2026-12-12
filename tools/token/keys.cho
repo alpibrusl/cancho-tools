@@ -1,0 +1,409 @@
+edition 9;
+
+module tokentool.keys;
+
+import std.bytes;
+import std.ed25519;
+
+// What `token` reads besides the token itself (docs/token.md section 2): keys, the seed, effects and the expiry. Every
+// function here is pure: bytes in, bytes out into a slice the caller sized, and a count or a negative answer. Nothing
+// here keeps or prints the seed.
+
+fn hexval(c: int) -> [] int {
+    if c >= '0' && c <= '9' {
+        return c - '0';
+    }
+    if c >= 'a' && c <= 'f' {
+        return c - 'a' + 10;
+    }
+    return 0 - 1;
+}
+
+// Lowercase hex text into `out`: how many bytes, or -1 (odd length, a digit that is not lowercase hex, no room).
+pub fn unhex[&t, &o](text: &t [byte], out: &!o [byte]) -> [] int {
+    if len(text) % 2 != 0 || len(text) / 2 > len(out) {
+        return 0 - 1;
+    }
+    var i = 0;
+    while i < len(text) / 2 {
+        let hi = hexval(int_of(text[2 * i]));
+        let lo = hexval(int_of(text[2 * i + 1]));
+        if hi < 0 || lo < 0 {
+            return 0 - 1;
+        }
+        out[i] = byte_of(hi * 16 + lo);
+        i = i + 1;
+    }
+    return len(text) / 2;
+}
+
+// `data` as lowercase hex into `out` (twice its length); answers that length.
+pub fn hex[&d, &o](data: &d [byte], out: &!o [byte]) -> [] int {
+    let digits = "0123456789abcdef";
+    var i = 0;
+    while i < len(data) {
+        let v = int_of(data[i]);
+        out[2 * i] = digits[v / 16];
+        out[2 * i + 1] = digits[v % 16];
+        i = i + 1;
+    }
+    return 2 * len(data);
+}
+
+fn b64val(c: int) -> [] int {
+    if c >= 'A' && c <= 'Z' {
+        return c - 'A';
+    }
+    if c >= 'a' && c <= 'z' {
+        return c - 'a' + 26;
+    }
+    if c >= '0' && c <= '9' {
+        return c - '0' + 52;
+    }
+    if c == '+' {
+        return 62;
+    }
+    if c == '/' {
+        return 63;
+    }
+    return 0 - 1;
+}
+
+// Padded base64 (RFC 4648 section 4) into `out`: how many bytes, or -1. A length that is not a multiple of four, a
+// character outside the alphabet, or `=` anywhere but the last one or two places is -1.
+pub fn unbase64[&t, &o](text: &t [byte], out: &!o [byte]) -> [] int {
+    let n = len(text);
+    if n % 4 != 0 {
+        return 0 - 1;
+    }
+    var pad = 0;
+    if n > 0 && int_of(text[n - 1]) == '=' {
+        pad = 1;
+        if int_of(text[n - 2]) == '=' {
+            pad = 2;
+        }
+    }
+    let size = n / 4 * 3 - pad;
+    if size > len(out) {
+        return 0 - 1;
+    }
+    var i = 0;
+    var o = 0;
+    while i < n {
+        var v = 0;
+        var j = 0;
+        while j < 4 {
+            var d = 0;
+            if i + j < n - pad {
+                d = b64val(int_of(text[i + j]));
+                if d < 0 {
+                    return 0 - 1;
+                }
+            }
+            v = v * 64 + d;
+            j = j + 1;
+        }
+        var k = 0;
+        while k < 3 {
+            if o < size {
+                out[o] = byte_of(v >> 16 - 8 * k & 255);
+            }
+            o = o + 1;
+            k = k + 1;
+        }
+        i = i + 4;
+    }
+    return size;
+}
+
+// The u32 at `at`, or -1 when it runs past `data`.
+fn be32[&d](data: &d [byte], at: int) -> [] int {
+    if at < 0 || at + 4 > len(data) {
+        return 0 - 1;
+    }
+    return int_of(data[at]) * 16777216 + int_of(data[at + 1]) * 65536 + int_of(data[at + 2]) * 256 + int_of(data[at + 3]);
+}
+
+// The end of the SSH string (u32 length, then the bytes) at `at`, or -1 when it runs past `data`.
+fn string_end[&d](data: &d [byte], at: int) -> [] int {
+    let n = be32(data, at);
+    if n < 0 || n > len(data) - at - 4 {
+        return 0 - 1;
+    }
+    return at + 4 + n;
+}
+
+// Whether the SSH string at `at` (which `string_end` accepted) holds exactly `want`.
+fn string_is[&d, &w](data: &d [byte], at: int, want: &w [byte]) -> [] bool {
+    return be32(data, at) == len(want) && bytes.equal(data[at + 4..at + 4 + len(want)], want);
+}
+
+// An Ed25519 public key blob (`string "ssh-ed25519"`, `string key`) into `out[0..32]`: 0, or -1.
+fn ed25519_blob[&d, &o](blob: &d [byte], out: &!o [byte]) -> [] int {
+    let e1 = string_end(blob, 0);
+    if e1 < 0 || !string_is(blob, 0, "ssh-ed25519") {
+        return 0 - 1;
+    }
+    let e2 = string_end(blob, e1);
+    if e2 != len(blob) || be32(blob, e1) != 32 {
+        return 0 - 1;
+    }
+    var i = 0;
+    while i < 32 {
+        out[i] = blob[e1 + 4 + i];
+        i = i + 1;
+    }
+    return 0;
+}
+
+// A key as `--to` and `--principal` take one (docs/token.md section 2): 64 hex digits, or `ssh-ed25519 BASE64` with
+// anything after a further space (a `.pub` file's comment). Into `out[0..32]`: 0, or -1.
+pub fn public_key[&t, &o](text: &t [byte], out: &!o [byte]) -> [] int {
+    if len(text) == 64 {
+        if unhex(text, out[0..32]) == 32 {
+            return 0;
+        }
+        return 0 - 1;
+    }
+    if !bytes.starts_with(text, "ssh-ed25519 ") {
+        return 0 - 1;
+    }
+    var end = 12;
+    while end < len(text) && int_of(text[end]) != ' ' && int_of(text[end]) != '\n' {
+        end = end + 1;
+    }
+    var answer = 0 - 1;
+    region r {
+        let blob = alloc_slice[r](len(text), byte_of(0));
+        let n = unbase64(text[12..end], blob);
+        if n > 0 && ed25519_blob(blob[0..n], out) == 0 {
+            answer = 0;
+        }
+    }
+    return answer;
+}
+
+// What `seed_of` answers when it cannot give a seed.
+pub fn unreadable() -> [] int {
+    return 0 - 1;
+}
+
+pub fn encrypted() -> [] int {
+    return 0 - 2;
+}
+
+pub fn not_ed25519() -> [] int {
+    return 0 - 3;
+}
+
+fn begin_line() -> [] &static [byte] {
+    return "-----BEGIN OPENSSH PRIVATE KEY-----";
+}
+
+fn end_line() -> [] &static [byte] {
+    return "-----END OPENSSH PRIVATE KEY-----";
+}
+
+// The private half of an `openssh-key-v1` file, decoded: its one Ed25519 key's seed into `out[0..32]`. 0, or one of
+// the answers above. OpenSSH's PROTOCOL.key: the magic, the cipher and KDF names and options, one public key, then the
+// private section: two equal check words, the key type, the public key, and 64 bytes that are the seed and the public
+// key again.
+fn openssh_seed[&d, &o](data: &d [byte], out: &!o [byte]) -> [] int {
+    let magic = "openssh-key-v1";
+    if len(data) < 15 || !bytes.equal(data[0..14], magic) || int_of(data[14]) != 0 {
+        return unreadable();
+    }
+    let cipher = 15;
+    let kdf = string_end(data, cipher);
+    if kdf < 0 {
+        return unreadable();
+    }
+    if !string_is(data, cipher, "none") {
+        return encrypted();
+    }
+    let options = string_end(data, kdf);
+    if options < 0 || !string_is(data, kdf, "none") {
+        return unreadable();
+    }
+    let count = string_end(data, options);
+    if count < 0 || be32(data, count) != 1 {
+        return unreadable();
+    }
+    let public = count + 4;
+    let private = string_end(data, public);
+    // the private section is the last thing in the file
+    if private < 0 || string_end(data, private) != len(data) {
+        return unreadable();
+    }
+    let p = private + 4;
+    let block = data[p..string_end(data, private)];
+    if be32(block, 0) < 0 || be32(block, 0) != be32(block, 4) {
+        return unreadable();
+    }
+    let kind_end = string_end(block, 8);
+    if kind_end < 0 {
+        return unreadable();
+    }
+    if !string_is(block, 8, "ssh-ed25519") {
+        return not_ed25519();
+    }
+    let pub_end = string_end(block, kind_end);
+    let priv_end = string_end(block, pub_end);
+    if pub_end < 0 || priv_end < 0 || be32(block, kind_end) != 32 || be32(block, pub_end) != 64 {
+        return unreadable();
+    }
+    let seed = block[pub_end + 4..pub_end + 36];
+    // the 64 bytes end with the public key, and that is the seed's key
+    var answer = 0;
+    region r {
+        let derived = alloc_slice[r](32, byte_of(0));
+        ed25519.public_key_from_seed(seed, derived);
+        if !bytes.equal(derived, block[pub_end + 36..pub_end + 68]) || !bytes.equal(derived, block[kind_end + 4..kind_end + 36]) {
+            answer = unreadable();
+        }
+        // and the file's own public key, before the private section, is that key too
+        let outer = alloc_slice[r](32, byte_of(0));
+        if ed25519_blob(data[public + 4..private], outer) != 0 || !bytes.equal(derived, outer) {
+            answer = unreadable();
+        }
+    }
+    if answer < 0 {
+        return answer;
+    }
+    var i = 0;
+    while i < 32 {
+        out[i] = seed[i];
+        i = i + 1;
+    }
+    return 0;
+}
+
+// The seed on standard input (docs/token.md section 2): 64 lowercase hex digits and at most one newline after them, or
+// an unencrypted OpenSSH private key holding one Ed25519 key. Into `out[0..32]`: 0, or `unreadable()`, `encrypted()`
+// or `not_ed25519()`. `work` is scratch of at least `len(input)` bytes, which the caller wipes.
+pub fn seed_of[&i, &o, &w](input: &i [byte], out: &!o [byte], work: &!w [byte]) -> [] int {
+    var n = len(input);
+    if n > 0 && int_of(input[n - 1]) == '\n' {
+        n = n - 1;
+        if n > 0 && int_of(input[n - 1]) == '\r' {
+            n = n - 1;
+        }
+    }
+    if n == 64 {
+        if unhex(input[0..64], out[0..32]) == 32 {
+            return 0;
+        }
+        return unreadable();
+    }
+    let begin = begin_line();
+    if !bytes.starts_with(input, begin) {
+        return unreadable();
+    }
+    // the base64 between the two lines, without line ends
+    var at = len(begin);
+    var w = 0;
+    var ended = false;
+    while at < n && !ended {
+        let c = int_of(input[at]);
+        if c == '-' {
+            ended = bytes.starts_with(input[at..n], end_line());
+            if !ended {
+                return unreadable();
+            }
+        } else if c != '\n' && c != '\r' {
+            work[w] = input[at];
+            w = w + 1;
+        }
+        at = at + 1;
+    }
+    if !ended {
+        return unreadable();
+    }
+    // decoded into a region that is wiped before it is left: the decoded key holds the seed
+    var answer = unreadable();
+    region r {
+        let decoded = alloc_slice[r](w, byte_of(0));
+        let d = unbase64(work[0..w], decoded);
+        if d > 0 {
+            answer = openssh_seed(decoded[0..d], out);
+        }
+        var k = 0;
+        while k < len(decoded) {
+            decoded[k] = byte_of(0);
+            k = k + 1;
+        }
+    }
+    return answer;
+}
+
+// An effect operand, `KIND:TARGET` (docs/token.md section 2): the kind (a decimal 0 to 255, no sign, no leading zero
+// but `0` itself), or -1. The target is the bytes after the first colon.
+pub fn effect_kind[&t](text: &t [byte]) -> [] int {
+    var i = 0;
+    var v = 0;
+    while i < len(text) && int_of(text[i]) != ':' {
+        let c = int_of(text[i]);
+        if c < '0' || c > '9' || i >= 3 || i == 1 && v == 0 {
+            return 0 - 1;
+        }
+        v = v * 10 + (c - '0');
+        i = i + 1;
+    }
+    if i == 0 || i == len(text) || v > 255 {
+        return 0 - 1;
+    }
+    return v;
+}
+
+// Where an effect operand's target starts (just after its first colon).
+pub fn effect_target_at[&t](text: &t [byte]) -> [] int {
+    var i = 0;
+    while int_of(text[i]) != ':' {
+        i = i + 1;
+    }
+    return i + 1;
+}
+
+// The order of two effects as cancho-token's spec section 1 orders them: by kind, then by target as bytes, a prefix
+// first. Below 0, 0 or above 0.
+pub fn effect_order[&a, &b](ka: int, a: &a [byte], kb: int, b: &b [byte]) -> [] int {
+    if ka != kb {
+        return ka - kb;
+    }
+    var i = 0;
+    while i < len(a) && i < len(b) {
+        let x = int_of(a[i]);
+        let y = int_of(b[i]);
+        if x != y {
+            return x - y;
+        }
+        i = i + 1;
+    }
+    return len(a) - len(b);
+}
+
+// `--until` (docs/token.md section 2): `none`, or a decimal of 1 to 18 digits with no leading zero but `0` itself.
+// Into `out[0]` and `out[1]`, the u32 halves of the expiry (both 4294967295 for none): 0, or -1.
+pub fn until[&t, &o](text: &t [byte], out: &!o [int]) -> [] int {
+    if bytes.equal(text, "none") {
+        out[0] = 4294967295;
+        out[1] = 4294967295;
+        return 0;
+    }
+    if len(text) == 0 || len(text) > 18 || len(text) > 1 && int_of(text[0]) == '0' {
+        return 0 - 1;
+    }
+    var v = 0;
+    var i = 0;
+    while i < len(text) {
+        let c = int_of(text[i]);
+        if c < '0' || c > '9' {
+            return 0 - 1;
+        }
+        v = v * 10 + (c - '0');
+        i = i + 1;
+    }
+    out[0] = v / 4294967296;
+    out[1] = v % 4294967296;
+    return 0;
+}

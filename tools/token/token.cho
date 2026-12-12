@@ -1,0 +1,395 @@
+edition 9;
+
+// `token` -- make a capability token of alpibrusl/cancho-token one block longer, signed by the seed on standard input.
+//
+//     token --op append [--on HEX] --to KEY [--principal KEY] [--scope PATTERN] --until MS|none --seed-in EFFECT...
+//
+// docs/token.md is the design. The signing and every check of the token are cancho-token's `src/token.cho` (`payload`,
+// `append`), at the revision CI checks out (section 6 there); this file reads the command line and the seed, and says
+// what happened as one record and an `end` record. It holds no file and no clock: the seed comes on standard input,
+// the token so far on the command line, and nothing it is given is written anywhere but standard output, which never
+// carries the seed.
+
+import std.buffer;
+import std.bytes;
+import std.json;
+import token;
+import tokentool.keys;
+import toolbox.built;
+import toolbox.cli;
+import toolbox.describe;
+import toolbox.fail;
+import toolbox.out;
+
+fn extra() -> [] &static [byte] {
+    return "token.malformed|8|never|--on is not lowercase hex of one well-formed token;token.not-last-key|8|never|the seed is not the key --on's last block names, so its holder could not append;token.wider|8|never|an effect that a block before the new one does not permit: a block only narrows;key.unreadable|8|never|standard input is not a seed: 64 hex digits, or an unencrypted OpenSSH private key holding one Ed25519 key";
+}
+
+fn flag_table() -> [] &static [byte] {
+    return "op||choice:append|none||append: the token one block longer;on||text|none||the token so far, in lowercase hex (absent: a first block, signed by the root's seed);to||text|none||the key that signs the next block: 64 hex digits, or ssh-ed25519 BASE64 as a .pub file holds it;principal||text|none||who may act under the block, a key as --to takes one (absent: anyone);scope||text|none|*|where the block holds, a pattern (cancho-token docs/spec.md section 2);until||text|none||the expiry, milliseconds since the Unix epoch, or none;seed-in||bool|none||read the signer's seed from standard input: 64 hex digits, or an unencrypted OpenSSH private key";
+}
+
+fn tool() -> [] describe.Tool {
+    return describe.Tool { name: "token", version: "0.1.0", summary: "Make a cancho-token capability token one block longer, signed by the seed on standard input; refuses a block wider than one before it and a seed that is not the last block's key, and holds no file, clock or network.", usage: "token --op append [--on HEX] --to KEY [--principal KEY] [--scope PATTERN] --until MS|none --seed-in EFFECT...", output: "stream", schema: "token.v1", flags: flag_table(), operands: "EFFECT...|text|1||KIND:TARGET, KIND a number from 0 to 255 (what it means is the reading program's) and TARGET the pattern after the first colon", rules: "args.unknown-flag;args.missing-value;args.bad-value;args.unexpected-value;args.duplicate-flag;args.required-flag;args.missing-operand;limit.input-too-large;token.malformed;token.not-last-key;token.wider;key.unreadable", extra_rules: extra(), limits: "", reversibility: "reversible-cheap", stdin: "with --seed-in", guarantees: "deterministic;idempotent;bounded_memory" };
+}
+
+fn built() -> [] describe.Built {
+    return describe.Built { authority: built.authority(), schema: built.schema(), compiler: built.compiler() };
+}
+
+// The longest token `--on` may be, and so the longest the tool makes: a region is 64 KiB, and a lend chain is a few
+// blocks of a few hundred bytes.
+fn most_token() -> [] int {
+    return 16384;
+}
+
+// The most standard input may hold: an OpenSSH Ed25519 key file is about 400 bytes.
+fn most_input() -> [] int {
+    return 8192;
+}
+
+fn problem[&h, &v](heap: &!h Heap, e: fail.Errors, rule: &static [byte], message: &static [byte], hint: &static [byte], key: &static [byte], value: &v [byte]) -> [heap] fail.Errors {
+    var w = fail.open_in(heap, extra(), rule, message, hint);
+    w = fail.no_repair(heap, w);
+    w = fail.detail_open(heap, w);
+    w = json.put_key(heap, w, key);
+    w = json.put_string(heap, w, value);
+    return fail.add(heap, e, w);
+}
+
+fn refused[&e](e: &e fail.Errors) -> [] bool {
+    return fail.count(e) > 0;
+}
+
+// Wipes `data`: the seed and what held it are not left behind in memory the tool gives back.
+fn wipe[&d](data: &!d [byte]) -> [] int {
+    var i = 0;
+    while i < len(data) {
+        data[i] = byte_of(0);
+        i = i + 1;
+    }
+    return 0;
+}
+
+// The flags the tool cannot do without, and the operands.
+fn required[&h, &p](heap: &!h Heap, parsed: &p cli.Parsed, errs: fail.Errors) -> [heap] fail.Errors {
+    let table = flag_table();
+    var e = errs;
+    if !cli.has(parsed, table, "op") {
+        e = problem(heap, e, "args.required-flag", "token needs --op: append is the one there is", "add --op append", "flags", "--op");
+    }
+    if !cli.has(parsed, table, "to") {
+        e = problem(heap, e, "args.required-flag", "token needs --to, the key that signs the next block", "add --to with the next holder's public key: 64 hex digits, or the ssh-ed25519 line of its .pub file", "flags", "--to");
+    }
+    if !cli.has(parsed, table, "until") {
+        e = problem(heap, e, "args.required-flag", "token needs --until: a lend that never ends is said, not defaulted", "add --until with milliseconds since the Unix epoch, or --until none", "flags", "--until");
+    }
+    if !cli.has(parsed, table, "seed-in") {
+        e = problem(heap, e, "args.required-flag", "the signer's seed comes on standard input, and only with --seed-in", "add --seed-in and send the seed on standard input: 64 hex digits, or an unencrypted OpenSSH private key", "flags", "--seed-in");
+    }
+    if cli.operand_count(parsed) == 0 {
+        e = problem(heap, e, "args.missing-operand", "token needs at least one EFFECT, KIND:TARGET", "name what the block allows, for example 16:WORK/*", "operand", "EFFECT");
+    }
+    return e;
+}
+
+// Standard input, at most `most_input()` bytes, into `into`: how many, or -1 if there was more.
+fn read_input[&i, &o](io: &!i Io, into: &!o [byte]) -> [io_read] int {
+    var n = 0;
+    var c = getchar(io);
+    while c >= 0 && n < len(into) {
+        into[n] = byte_of(c);
+        n = n + 1;
+        c = getchar(io);
+    }
+    if c >= 0 {
+        return 0 - 1;
+    }
+    return n;
+}
+
+// The new token, as the one record: its hex, its block count, its id (cancho-token docs/spec.md section 1) and the
+// key that signs the next block.
+fn answer[&h, &i, &t](heap: &!h Heap, io: &!i Io, tk: &t [byte]) -> [heap, io_write] bool {
+    var ok = false;
+    region r {
+        let text = alloc_slice[r](2 * len(tk), byte_of(0));
+        keys.hex(tk, text);
+        let id = alloc_slice[r](32, byte_of(0));
+        token.prefix_id(tk, token.blocks(tk), id);
+        let idx = alloc_slice[r](64, byte_of(0));
+        keys.hex(id, idx);
+        let at = token.last_next_key(tk);
+        let next = alloc_slice[r](64, byte_of(0));
+        keys.hex(tk[at..at + 32], next);
+        var w = json.writer(heap, len(text) + 256);
+        w = json.begin_object(heap, w);
+        w = json.put_key(heap, w, "type");
+        w = json.put_string(heap, w, "token");
+        w = json.put_key(heap, w, "token");
+        w = json.put_string(heap, w, text);
+        w = json.put_key(heap, w, "blocks");
+        w = json.put_int(heap, w, token.blocks(tk));
+        w = json.put_key(heap, w, "id");
+        w = json.put_string(heap, w, idx);
+        w = json.put_key(heap, w, "next_key");
+        w = json.put_string(heap, w, next);
+        ok = out.close_line(heap, io, w);
+    }
+    return ok;
+}
+
+// The effects as a block holds them (kind, u16 length, target), in the spec's order, into `enc`: its length, or -1 when
+// two are the same, with `which[0]` the operand index of the second.
+fn encode[&g, &p, &k, &o, &w, &x](args: &g Args, parsed: &p cli.Parsed, kinds: &k [int], order: &!o [int], enc: &!w [byte], which: &!x [int]) -> [args] int {
+    let n = cli.operand_count(parsed);
+    var i = 0;
+    while i < n {
+        order[i] = i;
+        i = i + 1;
+    }
+    // insertion sort: a block names a few effects
+    i = 1;
+    while i < n {
+        var j = i;
+        var moving = true;
+        while j > 0 && moving {
+            let a = cli.operand(args, parsed, order[j - 1]);
+            let b = cli.operand(args, parsed, order[j]);
+            let c = keys.effect_order(kinds[order[j - 1]], a[keys.effect_target_at(a)..len(a)], kinds[order[j]], b[keys.effect_target_at(b)..len(b)]);
+            if c > 0 {
+                let t = order[j];
+                order[j] = order[j - 1];
+                order[j - 1] = t;
+                j = j - 1;
+            } else {
+                if c == 0 {
+                    which[0] = order[j];
+                    return 0 - 1;
+                }
+                moving = false;
+            }
+        }
+        i = i + 1;
+    }
+    var at = 0;
+    i = 0;
+    while i < n {
+        let text = cli.operand(args, parsed, order[i]);
+        let target = text[keys.effect_target_at(text)..len(text)];
+        enc[at] = byte_of(kinds[order[i]]);
+        enc[at + 1] = byte_of(len(target) / 256);
+        enc[at + 2] = byte_of(len(target) % 256);
+        var k = 0;
+        while k < len(target) {
+            enc[at + 3 + k] = target[k];
+            k = k + 1;
+        }
+        at = at + 3 + len(target);
+        i = i + 1;
+    }
+    return at;
+}
+
+// The first effect, in the spec's order, that some block of `tk` does not permit; its offset in `enc`, or -1.
+fn first_wider[&t, &w](tk: &t [byte], enc: &w [byte], count: int) -> [] int {
+    var at = 0;
+    var i = 0;
+    while i < count {
+        if token.effect_denied(tk, enc, at, 1) {
+            return at;
+        }
+        at = at + 3 + (int_of(enc[at + 1]) * 256 + int_of(enc[at + 2]));
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn body[&h, &g, &p, &i](heap: &!h Heap, args: &g Args, parsed: &p cli.Parsed, io: &!i Io, errs: fail.Errors) -> [heap, args, io_read, io_write, err_write] int {
+    let table = flag_table();
+    var e = required(heap, parsed, errs);
+    var broken = false;
+    let n = cli.operand_count(parsed);
+    region r {
+        let to = alloc_slice[r](32, byte_of(0));
+        if cli.has(parsed, table, "to") && keys.public_key(cli.text(args, parsed, table, "to"), to) != 0 {
+            e = problem(heap, e, "args.bad-value", "--to is not a key: 64 hex digits, or ssh-ed25519 and the base64 of an Ed25519 key", "pass the next holder's public key as the ssh-ed25519 line of its .pub file, or as 64 lowercase hex digits", "flag", "--to");
+        }
+        let principal = alloc_slice[r](32, byte_of(0));
+        if cli.has(parsed, table, "principal") && keys.public_key(cli.text(args, parsed, table, "principal"), principal) != 0 {
+            e = problem(heap, e, "args.bad-value", "--principal is not a key: 64 hex digits, or ssh-ed25519 and the base64 of an Ed25519 key", "pass the principal's public key as --to takes one, or leave --principal out for anyone", "flag", "--principal");
+        }
+        let expiry = alloc_slice[r](2, 0);
+        if cli.has(parsed, table, "until") && keys.until(cli.text(args, parsed, table, "until"), expiry) != 0 {
+            e = problem(heap, e, "args.bad-value", "--until is milliseconds since the Unix epoch (at most 18 digits) or none", "pass --until 1795819212000, say, or --until none", "flag", "--until");
+        }
+        let scope = cli.text(args, parsed, table, "scope");
+        if len(scope) > 65535 {
+            e = problem(heap, e, "args.bad-value", "--scope is longer than a block holds (65,535 bytes)", "pass a shorter pattern", "flag", "--scope");
+        }
+        // the effects
+        let kinds = alloc_slice[r](n + 1, 0);
+        var size = 0;
+        var k = 0;
+        while k < n {
+            let text = cli.operand(args, parsed, k);
+            kinds[k] = keys.effect_kind(text);
+            if kinds[k] < 0 {
+                e = problem(heap, e, "args.bad-value", "an EFFECT is KIND:TARGET, KIND a number from 0 to 255", "write each effect as a number, a colon and the target, for example 16:WORK/*", "operand", text);
+            } else if len(text) - keys.effect_target_at(text) > 65535 {
+                e = problem(heap, e, "args.bad-value", "an EFFECT's target is longer than a block holds (65,535 bytes)", "pass a shorter target", "operand", text);
+            }
+            size = size + 3 + len(text);
+            k = k + 1;
+        }
+        let order = alloc_slice[r](n + 1, 0);
+        let which = alloc_slice[r](n + 1, 0);
+        let enc = alloc_slice[r](size + 1, byte_of(0));
+        var elen = 0;
+        borrow e as &er in {
+            if !refused(er) {
+                elen = encode(args, parsed, kinds, order, enc, which);
+            }
+        }
+        if elen < 0 {
+            e = problem(heap, e, "args.bad-value", "the same EFFECT is named twice", "name each effect once", "operand", cli.operand(args, parsed, which[0]));
+        }
+        // the token so far
+        var on_text = cli.text(args, parsed, table, "on");
+        if len(on_text) > 2 * most_token() {
+            e = problem(heap, e, "token.malformed", "--on is longer than a token token makes (16,384 bytes)", "pass the token whole, as the tool that made it printed it", "flag", "--on");
+            on_text = on_text[0..0];
+        }
+        let on = alloc_slice[r](len(on_text) / 2 + 1, byte_of(0));
+        var on_len = 0;
+        if cli.has(parsed, table, "on") && len(on_text) > 0 {
+            on_len = keys.unhex(on_text, on);
+            if on_len < 4 || !token.decode(on[0..on_len], 0, 255) {
+                e = problem(heap, e, "token.malformed", "--on is not lowercase hex of one well-formed token", "pass the token as the hex the tool that made it printed, whole", "flag", "--on");
+                on_len = 0;
+            }
+        }
+        // the seed, read only once everything else holds
+        let input = alloc_slice[r](most_input(), byte_of(0));
+        let work = alloc_slice[r](most_input(), byte_of(0));
+        let seed = alloc_slice[r](32, byte_of(0));
+        var have_seed = false;
+        borrow e as &er in {
+            have_seed = !refused(er);
+        }
+        if have_seed {
+            let got = read_input(io, input);
+            if got < 0 {
+                have_seed = false;
+                e = problem(heap, e, "limit.input-too-large", "standard input is longer than a seed or a key file (8,192 bytes)", "send only the seed: 64 hex digits, or the OpenSSH private key file", "limit", "8192");
+            } else {
+                let s = keys.seed_of(input[0..got], seed, work);
+                if s != 0 {
+                    have_seed = false;
+                    if s == keys.encrypted() {
+                        e = problem(heap, e, "key.unreadable", "the OpenSSH key on standard input is encrypted, and token reads only an unencrypted one", "give token the seed as 64 hex digits, or a key file with no passphrase", "input", "encrypted");
+                    } else if s == keys.not_ed25519() {
+                        e = problem(heap, e, "key.unreadable", "the OpenSSH key on standard input is not an Ed25519 key", "a token is signed with Ed25519: give an ssh-ed25519 key", "input", "not ssh-ed25519");
+                    } else {
+                        e = problem(heap, e, "key.unreadable", "standard input is not a seed: 64 hex digits, or an unencrypted OpenSSH private key", "send the seed as 64 lowercase hex digits, or the whole OpenSSH private key file", "input", "unreadable");
+                    }
+                }
+            }
+        }
+        if have_seed {
+            let pl = alloc_slice[r](32 + 2 + len(scope) + 4 + elen + 8, byte_of(0));
+            let pn = token.payload(principal, scope, enc[0..elen], n, expiry[0], expiry[1], pl);
+            let made = alloc_slice[r](on_len + pn + 100, byte_of(0));
+            let got = token.append(on[0..on_len], pl[0..pn], to, seed, made);
+            if got > 0 {
+                if !answer(heap, io, made[0..got]) {
+                    broken = true;
+                }
+            } else if got == 0 - 2 {
+                let at = token.last_next_key(on[0..on_len]);
+                let last = alloc_slice[r](64, byte_of(0));
+                keys.hex(on[at..at + 32], last);
+                e = problem(heap, e, "token.not-last-key", "the seed is not the key --on's last block names, so its holder could not append", "sign with the seed of the key in detail.key: the one the token was lent to", "key", last);
+            } else if got == 0 - 3 {
+                let at = first_wider(on[0..on_len], enc[0..elen], n);
+                let tl = int_of(enc[at + 1]) * 256 + int_of(enc[at + 2]);
+                var b = buffer.empty(heap, tl + 8);
+                b = buffer.push_nat(heap, b, int_of(enc[at]));
+                b = buffer.push(heap, b, byte_of(':'));
+                b = buffer.append(heap, b, enc[at + 3..at + 3 + tl]);
+                borrow b as &bb in {
+                    e = problem(heap, e, "token.wider", "the new block names an effect a block before it does not permit: a block only narrows", "name only effects the token already allows, or narrower ones (a longer target under a pattern ending in *)", "effect", buffer.bytes(bb));
+                }
+                buffer.drop(heap, b);
+            } else {
+                e = problem(heap, e, "token.malformed", "the block and --on do not make one well-formed token", "pass the token whole, as the tool that made it printed it", "flag", "--on");
+            }
+        }
+        wipe(seed);
+        wipe(input);
+        wipe(work);
+    }
+    var status = 0;
+    borrow e as &er in {
+        status = fail.exit_code(er);
+        if !broken && !out.error_records(heap, io, er, 0) {
+            broken = true;
+        }
+        if !broken {
+            var w = out.end_open(heap, "token", "token.v1", fail.count(er) == 0, fail.count(er) == 0);
+            w = json.put_key(heap, w, "errors");
+            w = json.put_int(heap, w, fail.count(er));
+            if !out.close_line(heap, io, w) {
+                broken = true;
+            }
+        }
+    }
+    fail.drop(heap, e);
+    if !broken && !out.flushed(io) {
+        broken = true;
+    }
+    if broken {
+        out.write_failed(io, "token");
+        return 1;
+    }
+    return status;
+}
+
+fn run[&h, &g, &i](heap: &!h Heap, args: &g Args, io: &!i Io) -> [heap, args, io_read, io_write, err_write] int {
+    let which = cli.subcommand(args);
+    if which != 0 {
+        return describe.answer(heap, io, which, tool(), built());
+    }
+    let (parsed, e) = cli.parse(heap, args, flag_table(), fail.empty_in(heap, extra()));
+    var status = 0;
+    borrow parsed as &p in {
+        status = body(heap, args, p, io, e);
+    }
+    cli.drop(heap, parsed);
+    return status;
+}
+
+fn main(world: World) -> [] int {
+    let Split { io, ffi, fs, heap, args, net, clock, signals, exec, tty } = split(world);
+    // No foreign code, no network, no clock, no signals, no other program, no terminal, and no file: the seed comes on
+    // standard input.
+    release(ffi);
+    release(net);
+    release(clock);
+    release(signals);
+    release(exec);
+    release(tty);
+    release(fs);
+    var status = 0;
+    borrow mut heap as &!h in {
+        borrow args as &g in {
+            borrow mut io as &!i in {
+                status = run(h, g, i);
+            }
+        }
+    }
+    release(heap);
+    release(args);
+    release(io);
+    return status;
+}

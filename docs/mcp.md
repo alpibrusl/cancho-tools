@@ -22,6 +22,8 @@ else.**
 > `--with run` lists it. A server that lists `run` can start whatever the `run` binary's programs directory
 > holds, and nothing it sends reaches that directory (it is in `run`'s source, baked by `dev/run_build`). The "eight"
 > below is the set at the time of writing, kept so the text still reads as what was measured then.
+> **Updated 2026-12-12.** `token` (`docs/token.md`), the twelfth tool, is never listed, with or without `--with`: it
+> signs with a seed on its standard input, and a listed tool's standard input is the call's, which a model writes.
 
 ## 1. What a call becomes
 

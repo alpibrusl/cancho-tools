@@ -5,6 +5,11 @@ on:
     branches: ["**"]
   pull_request:
 
+env:
+  # cancho-token (docs/token.md section 6): `token` signs with its src/token.cho at this commit, which
+  # scripts/deps.sh checks out into deps/ (it reads this line).
+  TOKEN_REV: 6ca6282711b0cbbdd8464b570b2deec0f5eb6ca0
+
 jobs:
   gate:
     runs-on: ubuntu-latest
@@ -24,11 +29,15 @@ jobs:
           curl -fsSL https://raw.githubusercontent.com/alpibrusl/cancho/main/scripts/install.sh | sh -s "${{ steps.pin.outputs.rev }}"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
+      - name: cancho-token, at the commit TOKEN_REV names
+        working-directory: tools
+        run: sh scripts/deps.sh
+
       - name: What the gates compare against (jq, strace, ripgrep), count instructions with (valgrind) and validate with (jsonschema)
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q jq strace ripgrep valgrind
-          pip install jsonschema zstandard
+          pip install jsonschema zstandard cryptography
 
       - name: Formatting
         working-directory: tools
@@ -99,11 +108,15 @@ jobs:
           curl -fsSL https://raw.githubusercontent.com/alpibrusl/cancho/main/scripts/install.sh | sh -s "${{ steps.pin.outputs.rev }}"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
+      - name: cancho-token, at the commit TOKEN_REV names
+        working-directory: tools
+        run: sh scripts/deps.sh
+
       - name: valgrind (the cost gate counts instructions) and jsonschema (the conformance harness imports it)
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q valgrind
-          pip install jsonschema zstandard
+          pip install jsonschema zstandard cryptography
 
       - name: Every mutant of the table scans is killed
         working-directory: tools

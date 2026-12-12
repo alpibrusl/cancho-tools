@@ -35,7 +35,7 @@ import dev.text;
 
 // The tools, in cancho.toml's order (`TOOLS`).
 fn tools() -> [] &static [byte] {
-    return "seek\nwrite\nreplace\npeek\njsonq\ntally\nhash\nlist\nmove\narchive\nrun";
+    return "seek\nwrite\nreplace\npeek\njsonq\ntally\nhash\nlist\nmove\narchive\nrun\ntoken";
 }
 
 fn generated_by() -> [] &static [byte] {

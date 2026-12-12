@@ -4,3 +4,4 @@ site/
 bench-out/
 # dev/package publishes into this beside .cancho-vcs and removes it; a stopped run may leave it
 .cancho-vcs.fresh/
+deps/

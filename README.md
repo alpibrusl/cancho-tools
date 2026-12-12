@@ -4,9 +4,9 @@
 
 [![ci](https://github.com/alpibrusl/cancho-tools/actions/workflows/ci.yml/badge.svg)](https://github.com/alpibrusl/cancho-tools/actions/workflows/ci.yml)
 
-**Ten small tools that AI agents and scripts can rely on, and one opt-in.** `seek`, `list`, `peek`, `jsonq`, `tally`, `hash`, `write`, `replace`, `move` and `archive` do the everyday work of `grep`, `ls`/`find`, `sed -n`, `jq`, `sort | uniq -c`, `sha256sum`, a careful `cp`/`mv` and `tar`/`gzip`, and `run` starts a program from a directory you chose, with explicit semantics, bounded resources, tagged refusals that often carry a repair, and a checkable authority row per binary. Every answer is JSON against a published schema, and every tool describes itself (`introspect`, `skill`); an [MCP server](docs/mcp.md) serves them to an agent runtime from that same description. Written in [cancho](https://github.com/alpibrusl/cancho). The [project page](https://alpibrusl.github.io/cancho-tools/) has one page per tool.
+**Twelve small tools that AI agents and scripts can rely on.** `seek`, `list`, `peek`, `jsonq`, `tally`, `hash`, `write`, `replace`, `move` and `archive` do the everyday work of `grep`, `ls`/`find`, `sed -n`, `jq`, `sort | uniq -c`, `sha256sum`, a careful `cp`/`mv` and `tar`/`gzip`; `run` (opt-in) starts a program from a directory you chose; and `token` makes a capability token one block longer, signed by a seed it reads on standard input. All of them come with explicit semantics, bounded resources, tagged refusals that often carry a repair, and a checkable authority row per binary. Every answer is JSON against a published schema, and every tool describes itself (`introspect`, `skill`); an [MCP server](docs/mcp.md) serves them to an agent runtime from that same description. Written in [cancho](https://github.com/alpibrusl/cancho). The [project page](https://alpibrusl.github.io/cancho-tools/) has one page per tool.
 
-**Status: early, ten tools and one opt-in built and tested.** Not claimed: that agents do better with these tools than with the incumbents. That needs an agent-in-the-loop evaluation ([cancho#228](https://github.com/alpibrusl/cancho/issues/228)) that has not been run. What is claimed is what the conformance gates check. What is missing is listed under "What it cannot do".
+**Status: early, twelve tools built and tested.** Not claimed: that agents do better with these tools than with the incumbents. That needs an agent-in-the-loop evaluation ([cancho#228](https://github.com/alpibrusl/cancho/issues/228)) that has not been run. What is claimed is what the conformance gates check. What is missing is listed under "What it cannot do".
 
 | Tool | Instead of | Does |
 |---|---|---|
@@ -21,6 +21,7 @@
 | `move` | `mv` | rename a file or directory in place, never over an existing name |
 | `archive` | `tar`, `gzip`, `unzip`, `zstd` | list, extract and create tar archives, gzip- or zstd-compressed or not, and zips; read bzip2 and xz; checked whole before any file is written ([docs/archive.md](docs/archive.md)) |
 | `run` | `exec`, `timeout` | **opt-in:** start one program from the deployer's directory with exact arguments, a fixed environment, a deadline and an output cap ([docs/next-tools.md](docs/next-tools.md) section 3) |
+| `token` | a signing script | make an [alpibrusl/cancho-token](https://github.com/alpibrusl/cancho-token) capability token one block longer, signed by the seed on standard input; a block wider than one before it, or the wrong key's seed, is refused; holds no file, clock or network ([docs/token.md](docs/token.md)) |
 
 ## One complete flow: two agents, one file
 
@@ -82,6 +83,7 @@ git clone https://github.com/alpibrusl/cancho-tools && cd cancho-tools
 REV=$(sed -n 's/^cancho *= *"\([0-9a-f]*\)".*/\1/p' cancho.toml)           # the compiler these sources need
 (cd ../cancho && git fetch -q origin && git checkout "$REV" && cargo build --release -p cancho)
 export PATH=$PWD/../cancho/target/release:$PWD/build:$PATH
+sh scripts/deps.sh                                                       # cancho-token, which token signs with
 cancho build                                                             # every tool into build/
 seek --root . --format text 'fn main' tools/seek/seek.cho                # try one
 seek introspect                                                          # flags, rules, limits, schema, authority (JSON)
@@ -185,7 +187,7 @@ Flags, more examples, and each tool's rules are in [docs/reference.md](docs/refe
 
 ## As an MCP server
 
-`server/mcp.cho` serves the ten default tools over MCP (`run` only if the server is built with `--with run`) (stdio, protocol `2025-06-18`). `tools/list` is generated from each tool's `introspect`, and a `tools/call` runs the binary and answers with its output byte for byte. It may start the binaries in the one directory it was built with, and nothing else; `--root` is the server's, never the model's.
+`server/mcp.cho` serves the ten default tools over MCP (`run` only if the server is built with `--with run`; `token` never, since a served tool's standard input is the model's and `token`'s is a seed) (stdio, protocol `2025-06-18`). `tools/list` is generated from each tool's `introspect`, and a `tools/call` runs the binary and answers with its output byte for byte. It may start the binaries in the one directory it was built with, and nothing else; `--root` is the server's, never the model's.
 
 ```sh
 mkdir -p build/dev && cancho build dev/mcp.cho dev/lib/*.cho contract/*.cho --std -o build/dev/mcp

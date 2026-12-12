@@ -46,6 +46,13 @@ fn opt_in[&n](name: &n [byte]) -> [] bool {
     return bytes.equal(name, "run");
 }
 
+// A tool the server never lists, asked or not: `token` signs with a seed on its standard input, and a tool the server
+// lists takes its standard input from the call, which a model writes (docs/token.md section 5). An agent's own program
+// runs it; a model never holds the seed.
+fn never_served[&n](name: &n [byte]) -> [] bool {
+    return bytes.equal(name, "token");
+}
+
 fn generated_path() -> [] &static [byte] {
     return "generated/mcp/tools.cho";
 }
@@ -595,7 +602,7 @@ fn definitions[&h, &x, &c, &d, &i, &s, &t, &b](heap: &!h Heap, exec: &x Exec("")
         let tool = devtool.text_of(heap, psrc, ptape, json.get(psrc, ptape, entry, "name"));
         borrow tool as &tb in {
             let tn = buffer.bytes(tb);
-            if opt_in(tn) == false || with_run {
+            if never_served(tn) == false && (opt_in(tn) == false || with_run) {
                 var path = buffer.empty(heap, 128);
                 if int_of(build_dir[0]) != 47 {
                     path = buffer.append(heap, path, "./");

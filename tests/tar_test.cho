@@ -687,3 +687,27 @@ pub fn test_a_256_byte_name_that_splits_at_155_is_written_and_read_back[&h](heap
     buffer.drop(heap, name);
     return 0;
 }
+
+fn letters[&h](heap: &!h Heap, n: int) -> [heap] buffer.Buffer {
+    var b = buffer.empty(heap, n + 1);
+    var i = 0;
+    while i < n {
+        b = buffer.push(heap, b, byte_of('a'));
+        i = i + 1;
+    }
+    return b;
+}
+
+pub fn test_a_name_over_4096_bytes_is_unsafe[&h](heap: &!h Heap) -> [heap] int {
+    let at_limit = letters(heap, 4096);
+    borrow at_limit as &a in {
+        test.assert(!tar.unsafe_name(buffer.bytes(a)));
+    }
+    buffer.drop(heap, at_limit);
+    let over = letters(heap, 4226);
+    borrow over as &o in {
+        test.assert(tar.unsafe_name(buffer.bytes(o)));
+    }
+    buffer.drop(heap, over);
+    return 0;
+}

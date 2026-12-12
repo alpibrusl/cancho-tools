@@ -77,7 +77,7 @@ fn flag_table() -> [] &static [byte] {
 }
 
 fn tool() -> [] describe.Tool {
-    return describe.Tool { name: "write", version: "0.1.0", summary: "Replace a file atomically, only if it holds what the caller says it holds (--if-sha256) or does not exist (--create); idempotent, locked, with --dry-run.", usage: "write [--root DIR] (--create [--parents] | --if-sha256 HEX) [--content-sha256 HEX] [--dry-run] [--max-bytes N] [--max-diff-lines N] (--stdin | --content-file PATH) [--format json|text] PATH", output: "document", schema: "write.v1", flags: flag_table(), operands: "PATH|path-write|1|1|the file to create or replace", rules: "args.unknown-flag;args.missing-value;args.bad-value;args.unexpected-value;args.duplicate-flag;args.conflict;args.required-flag;args.missing-operand;args.too-many-operands;path.empty;path.dotdot;path.absolute;path.outside-root;path.too-long;path.symlink;io.not-found;io.not-a-directory;io.is-a-directory;io.permission-denied;io.read-failed;io.write-failed;io.rename-unsupported;limit.input-too-large;precondition.required;precondition.hash-mismatch;precondition.content-mismatch;conflict.exists;conflict.locked", extra_rules: "", limits: "max-bytes|67108864|1073741824;max-diff-lines|200|100000", reversibility: "irreversible-bounded", stdin: "with --stdin", guarantees: "deterministic;idempotent;atomic;requires_precondition;dry_run" };
+    return describe.Tool { name: "write", version: "0.1.0", summary: "Replace a file atomically, only if it holds what the caller says it holds (--if-sha256) or does not exist (--create); idempotent, locked, with --dry-run.", usage: "write [--root DIR] (--create [--parents] | --if-sha256 HEX) [--content-sha256 HEX] [--dry-run] [--max-bytes N] [--max-diff-lines N] (--stdin | --content-file PATH) [--format json|text] PATH", output: "document", schema: "write.v1", flags: flag_table(), operands: "PATH|path-write|1|1|the file to create or replace", rules: "args.unknown-flag;args.missing-value;args.bad-value;args.unexpected-value;args.duplicate-flag;args.conflict;args.required-flag;args.missing-operand;args.too-many-operands;path.empty;path.dotdot;path.absolute;path.outside-root;path.too-long;path.symlink;path.bad-name;io.not-found;io.not-a-directory;io.is-a-directory;io.permission-denied;io.read-failed;io.write-failed;io.rename-unsupported;limit.input-too-large;precondition.required;precondition.hash-mismatch;precondition.content-mismatch;conflict.exists;conflict.locked", extra_rules: "", limits: "max-bytes|67108864|1073741824;max-diff-lines|200|100000", reversibility: "irreversible-bounded", stdin: "with --stdin", guarantees: "deterministic;idempotent;atomic;requires_precondition;dry_run" };
 }
 
 fn built() -> [] describe.Built {
@@ -415,6 +415,16 @@ fn beneath[&h, &g, &p, &f, &r, &s, &c, &a](heap: &!h Heap, args: &g Args, parsed
         e = fail.io_error(heap, e, 21, false, shown);
         return (e, Outcome { changed: false, created: false, planned: false, bytes: len(content), diff_truncated: false }, buffer.empty(heap, 1), buffer.empty(heap, 1));
     }
+    if sidecar(name) {
+        // A lock sidecar is held by writers while they work; replacing it would leave a held lock on an inode no longer at its name.
+        var w = fail.open(heap, "path.bad-name", "PATH is a lock sidecar, which writers hold while they work; write never replaces one", "write the file the lock belongs to, not its .cancho-lock sidecar");
+        w = fail.no_repair(heap, w);
+        w = fail.detail_open(heap, w);
+        w = json.put_key(heap, w, "path");
+        w = text.put(heap, w, shown);
+        e = fail.add(heap, e, w);
+        return (e, Outcome { changed: false, created: false, planned: false, bytes: len(content), diff_truncated: false }, buffer.empty(heap, 1), buffer.empty(heap, 1));
+    }
     let table = flag_table();
     let making = cli.has(parsed, table, "parents") && cli.has(parsed, table, "create");
     let dry = cli.has(parsed, table, "dry-run");
@@ -693,4 +703,8 @@ fn main(world: World) -> [] int {
     release(fs);
     release(io);
     return status;
+}
+
+fn sidecar[&n](name: &n [byte]) -> [] bool {
+    return len(name) >= 12 && bytes.equal(name[len(name) - 12..len(name)], ".cancho-lock");
 }

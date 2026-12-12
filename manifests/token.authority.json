@@ -62,6 +62,7 @@
   ],
   "foreign_symbols": [],
   "pure": [
+    "addw",
     "alphabet",
     "appends_only",
     "authority",
@@ -124,6 +125,8 @@
     "exit_of_in",
     "expected",
     "extra",
+    "fe_equal",
+    "fe_parity",
     "field",
     "field",
     "field_count",
@@ -175,6 +178,8 @@
     "listed",
     "low_mask64",
     "lshr64",
+    "m51",
+    "mac",
     "malformed",
     "mask32",
     "matches",
@@ -186,6 +191,7 @@
     "most_token",
     "name_of",
     "nearest",
+    "nibble_of",
     "none",
     "not32",
     "not_ed25519",
@@ -205,11 +211,11 @@
     "scan_for",
     "schema",
     "scope_denied",
-    "scratch_len",
     "second_range",
     "sha256_state_len",
     "sha512_state_len",
     "shell_builtin",
+    "shr51",
     "size",
     "size$int",
     "start",
@@ -229,7 +235,8 @@
     "value_index",
     "verify",
     "width_of",
+    "word",
     "writes"
   ],
-  "functions": 343
+  "functions": 351
 }

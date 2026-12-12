@@ -32,7 +32,7 @@ The README's "What it cannot do" is the list; these lines are the decisions behi
 
 1. **Keep main green and the pins current.**
    - CI on main stays green.
-   - The compiler pin (`cancho.toml`, 0.1.1 today) moves when a newer release passes the gate.
+   - The compiler pin (`cancho.toml`, 0.1.2 today) moves when a newer release passes the gate.
    - cancho-os's `TOOLS_REF` is offered the new commit when a change it uses lands (a `draft` there).
 2. **Make room for the builder.** `tools/archive/archive.cho` is 2,449 lines. Forge's builder refuses any change that grows
    a file over 2,000 lines, so two defects of R-19 (cancho-forge `docs/request-writer.md`) could not be fixed. Split it by

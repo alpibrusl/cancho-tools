@@ -283,6 +283,11 @@ pub fn operand[&h, &g, &r](heap: &!h Heap, args: &g Args, root: &r [byte], at: i
         }
         return (Resolved { full: out, shown: 0, ok: true }, e);
     }
+    if absolute && int_of(root[0]) != slash() {
+        e = path_error(heap, e, args, "path.absolute", "the path is absolute, and paths are relative to --root", "name the file relative to --root, from the directory --root names", at, "");
+        buffer.drop(heap, norm);
+        return (refused(heap), e);
+    }
     if absolute {
         var below = 0 - 1;
         var suggestion = buffer.empty(heap, 1);

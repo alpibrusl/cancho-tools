@@ -189,6 +189,7 @@
     "has_body",
     "has_control",
     "has_dotdot",
+    "has_format",
     "hash",
     "hash3",
     "have",
@@ -394,5 +395,5 @@
     "xround",
     "xxh64"
   ],
-  "functions": 596
+  "functions": 597
 }

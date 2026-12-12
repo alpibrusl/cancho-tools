@@ -1,8 +1,7 @@
 # `token`: make a capability token, with nothing but the seed
 
-> **Status, 2026-12-12: `--op append` built.** The design was written first (cancho `CONTRIBUTING.md`, "How a slice is
-> done") and the code followed; §9 says what the build changed, and the sections above were corrected in place. §8 is
-> `--op check`, cancho-os's judge, designed here only so the tool's shape holds both; it is built in its own slice. A
+> **Status, 2026-12-12: `--op append` built; `--op check` designed (§8), its code to follow.** Each design was written
+> first (cancho `CONTRIBUTING.md`, "How a slice is done") and the code followed; §9 says what the build changed. A
 > claim below is either **measured** (and says where), **read** (and names the file), or marked **open**.
 
 ## 0. What is being decided
@@ -118,14 +117,82 @@ would have to be made twice. `deps/` is ignored by git; a local build checks it 
 * The tool joins every gate the others pass (`schemas`, `manifest`, `package`, `mcp`, the site, the conformance
   suite).
 
-## 8. Later: `--op check`, cancho-os's judge
+## 8. `--op check`, cancho-os's judge (written before the code, 2026-12-12)
 
-Film C's judge (its decision 3) is the same tool, so the twelve stay twelve: `token --op check --keys KEYS.TXT LOG.TXT
-LENT.TXT...` reads files (so it adds `fs_read`, `dir_read` and `file_read` to the row, and is a reader still) and
-answers one record per link, from a changed file to its record line, the token that line names, and the token's
-blocks to the root line of `KEYS.TXT`, each `holds` or `fails`, with the signatures verified here by `token.chain_ok`:
-a judge that believes the board is not one. Its design is written when it is built, against the files film C's boards
-write.
+Film C's judge (its decision 3) is the same tool, so the twelve stay twelve. It reads what two boards wrote and
+answers, link by link, whether each change a lent key made is held by a chain of signed blocks back to the owner's
+key, no block wider than the one before. It verifies every signature itself, with cancho-token's `chain_ok`: a judge
+that believes the board is not one.
+
+### 8.1 The command
+
+```
+token --op check --owner KEY [--root DIR] BOARD...
+```
+
+* `--owner KEY`: the owner's public key, as `--to` takes one: the root every chain must start at (cancho-os's image key,
+  the yes the film walks back to).
+* `BOARD`: `key:HEX16:DIR`, a board's name as its `lend` says it (`key:` and sixteen hex digits, its host key's) and a
+  directory holding what was copied off that board: `LOG.TXT`, `LENT.TXT`, and every file the record says a lent key
+  changed, at the path the record names. One or more.
+* `--root DIR`: as every tool's, the directory the `DIR`s are under (default: the working directory).
+
+### 8.2 What it reads
+
+cancho-os's files, as cancho-os writes them; this is the one op of the tool that knows a program's words, and it says
+so in its usage:
+
+* **`LOG.TXT`** (cancho-os `docs/permissions.md`): one line each, fields split by a space; the last is the SHA-256, in
+  hex, of the one before's last field (64 zeros for the first), the line's other fields and a space. Fields 2 (who),
+  4 (action), 5 and 6 (names), 9 (the SHA-256 of what was written) and, on a lent key's line of thirteen, 11
+  (`token:` and the first sixteen hex digits of the token's id).
+* **`LENT.TXT`** (cancho-os `docs/lending.md` section 14): one token a line, in hex.
+* The kinds that change a file, by action, as cancho-os's `tests/checklent.py` reads them: `write`, `put` and `copy`
+  are 17, 18, 20 or 21; `append` 17, 18 or 21; `remove` and `mkdir` 17 or 18; `rename` 17, 18 or 22.
+
+### 8.3 What it answers
+
+One record a link, then the `end` record. A link is one of:
+
+| `claim` | holds when |
+|---|---|
+| `record` | every line of the board's `LOG.TXT` follows from the one before (its chain, and its number); one a board |
+| `line` | a line a lent key made that changed a file: `LENT.TXT` holds the token it names; the token's holder (its last block's `next_key`, named as the record names a key) is the line's key; and for some kind of its action, every block permits that kind on the line's name (`rename`: both names) |
+| `file` | the file at the name the last line that wrote it names is, in `DIR`, what that line says (its SHA-256) |
+| `block` | block `i` of a token a `line` named: its signature verifies under the key the chain expects (`--owner` for the first, then each block's `next_key`), its scope admits the board, and every effect it names is permitted by the blocks before it |
+| `root` | the token's first block is signed by `--owner` |
+
+Each record has `board`, `claim`, `holds` (true or false) and what it is about (`line`, `path`, `key`, `token`,
+`block`); one that does not hold has `why`. A `line` names the `token` whose `block` and `root` records follow, once a
+token. A block after one whose signature fails is not judged, and says so.
+
+Not judged, and said in the design rather than guessed at: **times** (a record line carries the board's uptime, not the
+date; the board checked expiry when it took the token and at each session) and **taking back** (`lend --no` is a line
+of the record, and the board refuses a token taken back; the judge reports the line, as `checklent.py` does). A line a
+refusal, a read, `lend` or `lend --no` made needs no effect and is not a link.
+
+### 8.4 The rules
+
+`token.fails` (exit 8), one error record when any link does not hold: detail `links`, how many. `token.malformed` when
+`LENT.TXT` holds a line that is not one well-formed token. `io.*` as the catalogue's, for a `DIR` or file not there.
+`args.bad-value` for a `BOARD` not `key:HEX16:DIR`. `--op check` takes no `--on`, `--to`, `--principal`, `--scope`,
+`--until` or `--seed-in`, and `--op append` no `--owner`: each is `args.unexpected-value`.
+
+### 8.5 Authority
+
+The row gains `fs_read("")`, `dir_read` and `file_read`: one binary does both ops. Still no write, clock or network; the
+seed is still read only by `append`, and the tool is still never served over MCP (§5). `--op check` reads no standard
+input.
+
+### 8.6 How it is tested
+
+* **Python is the oracle**: `tests/conformance/test_token.py` writes records and `LENT.TXT` as cancho-os does (each
+  line chained with `hashlib`, each token signed with `cryptography`), and holds every answer to what was written by
+  hand: a chain that holds; a block widened after signing (its signature then wrong); a block wider than the one before,
+  signed (the signature right, the width not); a line whose key is not the token's holder; a line changed after it was
+  chained; a file that is not what its line says; a token for another board; a first block not signed by `--owner`.
+* **Mutants** of the check (`scripts/token_mutants.py`, extended): each must make a test fail.
+* **On two boards**: cancho-os's `film-c.sh` runs it on what both kernels wrote (cancho-os `docs/film-c.md` 5.4).
 
 ## 9. What the build changed and measured
 

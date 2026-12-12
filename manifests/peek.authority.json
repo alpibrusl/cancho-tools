@@ -115,6 +115,7 @@
     "has",
     "has_control",
     "has_dotdot",
+    "has_format",
     "has_nul",
     "hex4",
     "hex_digit",
@@ -185,5 +186,5 @@
     "width_of",
     "writes"
   ],
-  "functions": 236
+  "functions": 237
 }

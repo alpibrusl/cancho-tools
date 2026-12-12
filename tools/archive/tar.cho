@@ -409,7 +409,7 @@ pub fn parse[&h, &d](heap: &!h Heap, data: &d [byte], most: int) -> [heap] Entri
                     going = false;
                 } else if flag == 'x' {
                     let (path_from, path_to) = pax_value(data, body_at, size, "path");
-                    if path_from >= 0 {
+                    if path_from >= 0 && path_to > path_from {
                         buffer.drop(heap, pending);
                         pending = buffer.append(heap, buffer.empty(heap, path_to - path_from), data[path_from..path_to]);
                         has_pending = true;
@@ -693,7 +693,7 @@ fn collected[&h, &y, &s](heap: &!h Heap, st: &!y [int], side: &s buffer.Buffer, 
     let data = buffer.bytes(side);
     if st[c_flag()] == 'x' {
         let (path_from, path_to) = pax_value(data, 0, size, "path");
-        if path_from >= 0 {
+        if path_from >= 0 && path_to > path_from {
             buffer.drop(heap, p);
             p = buffer.append(heap, buffer.empty(heap, path_to - path_from), data[path_from..path_to]);
             st[c_has_pending()] = 1;

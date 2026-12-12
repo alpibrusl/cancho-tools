@@ -8,6 +8,9 @@
       "$ref": "#/$defs/token"
     },
     {
+      "$ref": "#/$defs/link"
+    },
+    {
       "$ref": "#/$defs/error_record"
     },
     {
@@ -186,6 +189,10 @@
         "errors": {
           "type": "integer",
           "minimum": 0
+        },
+        "links": {
+          "type": "integer",
+          "minimum": 0
         }
       },
       "required": [
@@ -243,6 +250,64 @@
         "blocks",
         "id",
         "next_key"
+      ],
+      "additionalProperties": false
+    },
+    "link": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "link"
+        },
+        "board": {
+          "$ref": "#/$defs/text_or_bytes"
+        },
+        "claim": {
+          "enum": [
+            "record",
+            "line",
+            "file",
+            "block",
+            "root"
+          ]
+        },
+        "holds": {
+          "type": "boolean"
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "lines": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "block": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "key": {
+          "$ref": "#/$defs/text_or_bytes"
+        },
+        "action": {
+          "$ref": "#/$defs/text_or_bytes"
+        },
+        "path": {
+          "$ref": "#/$defs/text_or_bytes"
+        },
+        "token": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{16}$"
+        },
+        "why": {
+          "$ref": "#/$defs/text_or_bytes"
+        }
+      },
+      "required": [
+        "type",
+        "board",
+        "claim",
+        "holds"
       ],
       "additionalProperties": false
     }

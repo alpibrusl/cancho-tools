@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Mutation check of `token` (docs/token.md section 7): each mutant is tools/token/token.cho or keys.cho with one
-deliberate defect, rebuilt, and run against `test_token`. A mutant is killed when a test fails. The file is restored
+"""Mutation check of `token` (docs/token.md sections 7 and 8.6): each mutant is tools/token/token.cho, keys.cho or
+check.cho with one deliberate defect, rebuilt, and run against `test_token` and `test_token_check`. A mutant is killed when a test fails. The file is restored
 after every mutant, whatever happens.
 
     python3 scripts/token_mutants.py [name-substring ...]
@@ -17,6 +17,7 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 TOOL = ROOT / "tools" / "token" / "token.cho"
 KEYS = ROOT / "tools" / "token" / "keys.cho"
+CHECK = ROOT / "tools" / "token" / "check.cho"
 COMPILER = os.environ.get("CANCHO", "cancho")
 
 # (file, name, the text replaced, its replacement): each `old` occurs exactly once in its file.
@@ -63,10 +64,35 @@ MUTANTS = [
     (TOOL, "a wider block names the wrong effect", "        if token.effect_denied(tk, enc, at, 1) {\n            return at;", "        if token.effect_denied(tk, enc, at, 1) || true {\n            return at;"),
     (TOOL, "the id is of the first block only", "token.prefix_id(tk, token.blocks(tk), id);", "token.prefix_id(tk, 1, id);"),
     (TOOL, "next_key is the first block's", "        let at = token.last_next_key(tk);\n        let next", "        let at = token.last_next_key(tk[0..len(tk)]) * 0 + 4 + len(tk) - len(tk) + 0;\n        let next"),
+    # check.cho and --op check: the judge (section 8)
+    (CHECK, "the record's chain is not checked", "                ok = bytes.equal(made, line[last + 1..len(line)]);", "                ok = true;"),
+    (CHECK, "a line's number is not checked", " && is_number(field_of(line, 0), n);", ";"),
+    (CHECK, "an unfinished last line is taken", "            var ok = e < len(log);", "            var ok = true;"),
+    (CHECK, "each line chains from the first", "                    prev[i] = line[last + 1 + i];", "                    prev[i] = prev[i];"),
+    (CHECK, "the line's key is not held to the token's", "                    if !bytes.equal(holder, who) {", "                    if false {"),
+    (CHECK, "every block lends everything", "        yes = len(name) < 65536 && !token.effect_denied(tk, enc, 0, 1);", "        yes = true;"),
+    (CHECK, "create does not lend a write", "        return 2 + 4 + 16 + 32;", "        return 2 + 4 + 32;"),
+    (CHECK, "the root is not checked", "        let rooted = token.chain_ok(upto[0..p1], owner);", "        let rooted = true;"),
+    (CHECK, "a later block's signature is not checked", "                if i > 0 && !token.chain_ok(upto[0..pi], owner) {", "                if false {"),
+    (CHECK, "the scope is not checked", "                } else if token.scope_denied(upto[0..pi], board) {", "                } else if false {"),
+    (CHECK, "a wider block is not found", "                        if token.effect_denied(before[0..pb], tk, p, 1) {", "                        if false {"),
+    (CHECK, "a block is judged against the first block only", "                    let pb = prefix_of(tk, i, before);", "                    let pb = prefix_of(tk, 1, before);"),
+    (CHECK, "a file is not compared", "            } else if !bytes.equal(hex, want) {", "            } else if false {"),
+    (CHECK, "a file not there is not said", "            if sha_of_file(fs, path, hex) != 0 {", "            if sha_of_file(fs, path, hex) != 0 && false {"),
+    (CHECK, "a path outside the copy is opened", "    if holds && outside {", "    if false {"),
+    (CHECK, "a key is named by the wrong bytes", "        keys.hex(digest[0..8], out[4..20]);", "        keys.hex(digest[1..9], out[4..20]);"),
+    (CHECK, "a token is found by any id", "                    if bytes.equal(idx[0..16], id16) {", "                    if true {"),
+    (CHECK, "a block after a bad one is judged", "            var holds = good;", "            var holds = true;"),
+    (CHECK, "a malformed LENT.TXT line is not said", "            if bad > 0 {", "            if false {"),
+    (TOOL, "--owner is not required", "    if !have_owner {", "    if false {"),
+    (TOOL, "a bad BOARD is taken", "        if check.dir_at(cli.operand(args, parsed, k)) < 0 {", "        if false {"),
+    (TOOL, "a failing link is not an error", "    if c.fails > 0 {", "    if false {"),
+    (TOOL, "--op check takes --op append's flags", "        if cli.has(parsed, table, only[at..end]) && !bytes.equal(only[at..end], \"scope\") || bytes.equal(only[at..end], \"scope\") && cli.value_index(parsed, table, \"scope\") >= 0 {", "        if false {"),
+    (TOOL, "--op append takes --owner", '    if cli.has(parsed, table, "owner") {', "    if false {"),
     (TOOL, "the seed is printed", 'w = json.put_string(heap, w, "token");\n        w = json.put_key(heap, w, "token");', 'w = json.put_string(heap, w, "token");\n        w = json.put_key(heap, w, "token");\n        w = json.put_string(heap, w, "x");\n        w = json.put_key(heap, w, "seed");'),
 ]
 
-originals = {TOOL: TOOL.read_text(), KEYS: KEYS.read_text()}
+originals = {TOOL: TOOL.read_text(), KEYS: KEYS.read_text(), CHECK: CHECK.read_text()}
 
 
 def restore(*_):
@@ -78,7 +104,7 @@ def build_and_test():
     b = subprocess.run([COMPILER, "build", "--bin", "token"], cwd=ROOT, capture_output=True, text=True)
     if b.returncode:
         return "does not build", b.stderr.strip()[:140]
-    p = subprocess.run([sys.executable, "-W", "ignore", "-m", "unittest", "test_token"], cwd=ROOT / "tests" / "conformance",
+    p = subprocess.run([sys.executable, "-W", "ignore", "-m", "unittest", "test_token", "test_token_check"], cwd=ROOT / "tests" / "conformance",
                        capture_output=True, text=True, timeout=900)
     failed = sorted({l.split(" ")[1] for l in (p.stdout + p.stderr).splitlines() if l.startswith(("FAIL:", "ERROR:"))})
     return ("killed" if p.returncode else "SURVIVED"), ", ".join(failed[:3])

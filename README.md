@@ -21,7 +21,7 @@
 | `move` | `mv` | rename a file or directory in place, never over an existing name |
 | `archive` | `tar`, `gzip`, `unzip`, `zstd` | list, extract and create tar archives, gzip- or zstd-compressed or not, and zips; read bzip2 and xz; checked whole before any file is written ([docs/archive.md](docs/archive.md)) |
 | `run` | `exec`, `timeout` | **opt-in:** start one program from the deployer's directory with exact arguments, a fixed environment, a deadline and an output cap ([docs/next-tools.md](docs/next-tools.md) section 3) |
-| `token` | a signing script | make an [alpibrusl/cancho-token](https://github.com/alpibrusl/cancho-token) capability token one block longer, signed by the seed on standard input; a block wider than one before it, or the wrong key's seed, is refused; holds no file, clock or network ([docs/token.md](docs/token.md)) |
+| `token` | a signing script | make an [alpibrusl/cancho-token](https://github.com/alpibrusl/cancho-token) capability token one block longer, signed by the seed on standard input; a block wider than one before it, or the wrong key's seed, is refused. With `--op check`, judge what lent keys did on cancho-os boards: each file they wrote, line by line and block by block back to the owner's key, every signature verified. Writes no file; holds no clock or network ([docs/token.md](docs/token.md)) |
 
 ## One complete flow: two agents, one file
 

@@ -85,6 +85,14 @@ jobs:
         working-directory: tools
         run: build/dev/site --build "$PWD/build" --out "$RUNNER_TEMP/site"
 
+      # A conformance test in cancho (the others are still Python): like the dev programs it has no PATH,
+      # so it is given the built tools' directory and strace.
+      - name: write --create never replaces a name (tests/conformance/write_create.cho)
+        working-directory: tools
+        run: |
+          cancho build tests/conformance/write_create.cho dev/lib/*.cho contract/*.cho --std -o build/dev/write_create
+          build/dev/write_create --build "$PWD/build" --strace "$(command -v strace)"
+
       - name: M1-M9 and D14 -- the offline gates
         working-directory: tools
         run: python3 -W ignore -m unittest discover -s tests/conformance -v

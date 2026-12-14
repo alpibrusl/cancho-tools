@@ -5,10 +5,9 @@ import std.buffer;
 import std.bytes;
 import std.dirs;
 import std.io;
-import std.process;
 import dev.devio;
 import dev.devtool;
-import dev.pyjson;
+import dev.judge;
 import dev.race;
 
 // `tests/conformance/write_create` -- `write --create` never replaces a name, by the kernel (`atomic.create`:
@@ -49,11 +48,6 @@ fn hold() -> [] &static [byte] {
     return "renameat,renameat2:delay_enter=1000ms";
 }
 
-// The longest the creator waits for the temporary, and the longest a writer may run, in milliseconds.
-fn patience() -> [] int {
-    return 60000;
-}
-
 fn races() -> [] int {
     return 20;
 }
@@ -79,75 +73,7 @@ fn creator_detail() -> [] &static [byte] {
     return "{\"path\":\"dest\",\"actual_sha256\":\"28c6697920538d0e2db35f8a71dba6da88ae8f5dbd68627e1fa7cdfa25021477\"}";
 }
 
-// ---- problems ------------------------------------------------------------------
-
-// `why` with one more problem, a line of its own. A case passes when it ends with none.
-fn problem[&h, &a, &b](heap: &!h Heap, why: buffer.Buffer, first: &a [byte], second: &b [byte]) -> [heap] buffer.Buffer {
-    var w = buffer.append(heap, why, "    ");
-    w = buffer.append(heap, w, first);
-    w = buffer.append(heap, w, second);
-    return buffer.push(heap, w, byte_of('\n'));
-}
-
-fn check[&h, &a](heap: &!h Heap, why: buffer.Buffer, holds: bool, text: &a [byte]) -> [heap] buffer.Buffer {
-    if holds {
-        return why;
-    }
-    return problem(heap, why, text, "");
-}
-
-fn size_of[&w](why: &w buffer.Buffer) -> [] int {
-    return buffer.size(why);
-}
-
 // ---- files ---------------------------------------------------------------------
-
-// Make `name` beneath `dir` with O_CREAT|O_EXCL and write `data`: 0 or an errno. Not `dev.devio.write_file`, which
-// is the contract's own atomic replace: the creator takes no lock and uses nothing of the code under test.
-fn make[&d, &n, &x](dir: &d Dir, name: &n [byte], data: &x [byte]) -> [dir_write, file_write] int {
-    var errno = 0;
-    match dir_open_new(dir, name) {
-        Opened::Failed(reason) => {
-            return reason;
-        }
-        Opened::Ok(opened) => {
-            var file = opened;
-            borrow mut file as &!f in {
-                var at = 0;
-                while at < len(data) && errno == 0 {
-                    match file_write(f, data[at..len(data)]) {
-                        Done::Ok(n) => {
-                            at = at + n;
-                        }
-                        Done::Failed(reason) => {
-                            errno = reason;
-                        }
-                    }
-                }
-            }
-            file_close(file);
-        }
-    }
-    return errno;
-}
-
-// Does `name` hold exactly `want`?
-fn holds[&h, &d, &n, &w](heap: &!h Heap, dir: &d Dir, name: &n [byte], want: &w [byte]) -> [heap, dir_read, file_read] bool {
-    let (data, errno) = devio.read_file(heap, dir, name);
-    var same = false;
-    borrow data as &b in {
-        same = errno == 0 && bytes.equal(buffer.bytes(b), want);
-    }
-    buffer.drop(heap, data);
-    return same;
-}
-
-// Is there nothing called `name`?
-fn absent[&h, &d, &n](heap: &!h Heap, dir: &d Dir, name: &n [byte]) -> [heap, dir_read, file_read] bool {
-    let (data, errno) = devio.read_file(heap, dir, name);
-    buffer.drop(heap, data);
-    return errno == 2;
-}
 
 // The writers' temporaries in `dir`: how many there are (-1 when the directory cannot be listed), and how many hold
 // exactly the writer's content.
@@ -163,7 +89,7 @@ fn temporaries[&h, &d](heap: &!h Heap, dir: &d Dir) -> [heap, dir_read, file_rea
         while found >= 0 && i < dirs.count(n) {
             if bytes.ends_with(dirs.name(n, i), ".cancho-tmp") {
                 found = found + 1;
-                if holds(heap, dir, dirs.name(n, i), writers()) {
+                if judge.holds(heap, dir, dirs.name(n, i), writers()) {
                     whole = whole + 1;
                 }
             }
@@ -176,17 +102,10 @@ fn temporaries[&h, &d](heap: &!h Heap, dir: &d Dir) -> [heap, dir_read, file_rea
 
 fn no_temporary[&h, &d](heap: &!h Heap, dir: &d Dir, why: buffer.Buffer) -> [heap, dir_read, file_read] buffer.Buffer {
     let (found, whole) = temporaries(heap, dir);
-    return check(heap, why, found == 0, "the writer's temporary was left");
+    return judge.check(heap, why, found == 0, "the writer's temporary was left");
 }
 
 // ---- the writer ----------------------------------------------------------------
-
-// `strace`'s arguments before the program's, injecting `inject` into the renames.
-fn traced[&h, &i](heap: &!h Heap, list: buffer.Buffer, inject: &i [byte]) -> [heap] buffer.Buffer {
-    var b = buffer.append(heap, list, "-f\n-qq\n-o\n/dev/null\n-e\ntrace=renameat,renameat2\n-e\ninject=");
-    b = buffer.append(heap, b, inject);
-    return buffer.push(heap, b, byte_of('\n'));
-}
 
 // The program to start: `strace` when something is injected, else the tool.
 fn program_of[&h, &b, &s, &i](heap: &!h Heap, build: &b [byte], strace: &s [byte], inject: &i [byte]) -> [heap] buffer.Buffer {
@@ -201,7 +120,7 @@ fn program_of[&h, &b, &s, &i](heap: &!h Heap, build: &b [byte], strace: &s [byte
 fn list_of[&h, &b, &i, &a](heap: &!h Heap, build: &b [byte], inject: &i [byte], args: &a [byte]) -> [heap] buffer.Buffer {
     var list = buffer.empty(heap, 512);
     if len(inject) > 0 {
-        list = traced(heap, list, inject);
+        list = judge.traced(heap, list, "/dev/null", "renameat,renameat2", inject);
         list = buffer.append(heap, list, build);
         list = buffer.append(heap, list, "/write\n");
     }
@@ -209,61 +128,27 @@ fn list_of[&h, &b, &i, &a](heap: &!h Heap, build: &b [byte], inject: &i [byte], 
     return buffer.append(heap, list, args);
 }
 
-// Start `program` with `argv` in `work`, the file `input` beneath `work` on its standard input and its standard
-// output on `out`.
-fn start[&x, &w, &p, &v](exec: &x Exec(""), work: &w Dir, program: &p [byte], argv: &v [byte], out: ChildEnd) -> [exec(""), dir_read] Spawned {
-    match dir_open_read(work, "input") {
-        Opened::Failed(errno) => {
-            child_end_close(out);
-            return Spawned::Failed(errno);
-        }
-        Opened::Ok(input) => {
-            return exec_spawn_in(exec, work, program, argv, "", Stdio::File(input), Stdio::Pipe(out), Stdio::Null);
-        }
-    }
-}
-
-// Sleep `ms` milliseconds: a poller with nothing in it.
-fn nap(ms: int) -> [poll] int {
-    match poller_new() {
-        Polling::Failed(errno) => {
-            return errno;
-        }
-        Polling::Ok(made) => {
-            var poller = made;
-            region r {
-                let events = alloc_slice[r](2, 0);
-                borrow mut poller as &!p in {
-                    poller_wait(p, events, ms);
-                }
-            }
-            poller_close(poller);
-            return 0;
-        }
-    }
-}
-
 // The creator: wait until the writer's temporary is whole, make `dest` with `data`, and see that the writer still
 // had its temporary after that. Every way this can go wrong is a problem that says so.
 fn create[&h, &c, &d, &x](heap: &!h Heap, clock: &c Clock, dir: &d Dir, data: &x [byte], why: buffer.Buffer) -> [heap, clock, poll, dir_read, dir_write, file_read, file_write] buffer.Buffer {
-    let deadline = clock_ms(clock) + patience();
+    let deadline = clock_ms(clock) + judge.patience();
     var ready = false;
     while ready == false && clock_ms(clock) < deadline {
         let (found, whole) = temporaries(heap, dir);
         ready = whole == 1;
         if ready == false {
-            nap(1);
+            judge.nap(1);
         }
     }
     if ready == false {
-        return problem(heap, why, "the race was not made: ", "the writer's whole temporary never appeared");
+        return judge.problem(heap, why, "the race was not made: ", "the writer's whole temporary never appeared");
     }
-    if make(dir, "dest", data) != 0 {
-        return problem(heap, why, "the race was not made: ", "the creator could not make dest (the writer was there first, or the disk failed)");
+    if judge.make(dir, "dest", data) != 0 {
+        return judge.problem(heap, why, "the race was not made: ", "the creator could not make dest (the writer was there first, or the disk failed)");
     }
     let (found, whole) = temporaries(heap, dir);
     if whole != 1 {
-        return problem(heap, why, "the race was not made: ", "the rename had already run when the creator was done");
+        return judge.problem(heap, why, "the race was not made: ", "the rename had already run when the creator was done");
     }
     return why;
 }
@@ -280,97 +165,23 @@ struct Ended {
 fn run[&h, &x, &c, &w, &d, &g, &i, &a, &r, &s](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, work: &w Dir, dir: &d Dir, build: &g [byte], strace: &s [byte], inject: &i [byte], args: &a [byte], creator: &r [byte], why: buffer.Buffer) -> [heap, exec(""), clock, poll, dir_read, dir_write, file_read, file_write] (buffer.Buffer, Ended, buffer.Buffer) {
     let program = program_of(heap, build, strace, inject);
     let list = list_of(heap, build, inject, args);
-    var out = buffer.empty(heap, 1);
-    var ended = Ended { code: 0 - 1, after: 0 };
-    var w = why;
+    var started = judge.Started::Failed(0);
     borrow program as &p in {
         borrow list as &l in {
-            let (argv, ok) = race.argv_of(heap, buffer.bytes(l));
-            borrow argv as &v in {
-                let (o, e, m) = watched(heap, exec, clock, work, dir, buffer.bytes(p), process.list(v), creator, w);
-                buffer.drop(heap, out);
-                out = o;
-                ended = e;
-                w = m;
-            }
-            process.drop(heap, argv);
+            judge.drop(started);
+            started = judge.start(heap, exec, work, buffer.bytes(p), buffer.bytes(l), "input");
         }
     }
     buffer.drop(heap, list);
     buffer.drop(heap, program);
-    return (out, ended, w);
-}
-
-// `run`, of `program` with `argv`.
-fn watched[&h, &x, &c, &w, &d, &p, &v, &r](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, work: &w Dir, dir: &d Dir, program: &p [byte], argv: &v [byte], creator: &r [byte], why: buffer.Buffer) -> [heap, exec(""), clock, poll, dir_read, dir_write, file_read, file_write] (buffer.Buffer, Ended, buffer.Buffer) {
-    match process.channels() {
-        process.Channels::Failed(errno) => {
-            return (buffer.empty(heap, 1), Ended { code: 0 - 1, after: 0 }, problem(heap, why, "no pipe for the writer", ""));
-        }
-        process.Channels::Ok(to_child, child_in, from_child, child_out) => {
-            // The input is a file, so that the writer sees its end while the creator works; `capture` wants a channel
-            // for it all the same, and closes it.
-            child_end_close(child_in);
-            match start(exec, work, program, argv, child_out) {
-                Spawned::Failed(errno) => {
-                    process.close(to_child, from_child);
-                    return (buffer.empty(heap, 1), Ended { code: 0 - 1, after: 0 }, problem(heap, why, "the writer (or strace) could not be started", ""));
-                }
-                Spawned::Ok(child) => {
-                    var w = why;
-                    if len(creator) > 0 {
-                        w = create(heap, clock, dir, creator, w);
-                    }
-                    let done = clock_ms(clock);
-                    let (out, ran) = process.capture(heap, clock, child, to_child, from_child, "", devio.most_bytes(), patience());
-                    var code = 0 - 2;
-                    match ran {
-                        process.Ran::Code(n) => {
-                            code = n;
-                        }
-                        process.Ran::Signaled(n) => {
-                        }
-                        process.Ran::TimedOut => {
-                        }
-                        process.Ran::TooMuch => {
-                        }
-                        process.Ran::Failed(n) => {
-                        }
-                    }
-                    return (out, Ended { code: code, after: clock_ms(clock) - done }, w);
-                }
-            }
-        }
+    var w = why;
+    if len(creator) > 0 {
+        w = create(heap, clock, dir, creator, w);
     }
-}
-
-// `why`, and a problem unless the writer ended with `code` and printed one JSON document whose members
-// `keys` (`\n`-joined, each a `/`-joined path) are `wants` (`\n`-joined, as JSON).
-fn answered[&h, &o, &k, &w](heap: &!h Heap, why: buffer.Buffer, ended: Ended, out: &o [byte], code: int, keys: &k [byte], wants: &w [byte]) -> [heap] buffer.Buffer {
-    var b = check(heap, why, ended.code == code, "the exit status is not the one expected");
-    let (tape, parsed) = devtool.tape_of(heap, out);
-    if parsed {
-        borrow tape as &t in {
-            var k = 0;
-            while k < devtool.entries(keys) {
-                let key = devtool.entry(keys, k);
-                let (value, ok) = race.value_at(heap, buffer.empty(heap, 128), out, contents(t), key, pyjson.ascii());
-                var same = false;
-                borrow value as &v in {
-                    same = ok && bytes.equal(buffer.bytes(v), devtool.entry(wants, k));
-                }
-                buffer.drop(heap, value);
-                if same == false {
-                    b = problem(heap, b, "not as expected: ", key);
-                }
-                k = k + 1;
-            }
-        }
-    } else {
-        b = problem(heap, b, "the output is not one JSON document", "");
-    }
-    unbox_slice(heap, tape);
-    return b;
+    let done = clock_ms(clock);
+    let (out, code) = judge.finish(heap, clock, started);
+    w = judge.check(heap, w, code != 0 - 1, "the writer (or strace) could not be started");
+    return (out, Ended { code: code, after: clock_ms(clock) - done }, w);
 }
 
 // The scratch directory beneath `base`, empty but for `root/`, `root/plain.txt` and `input` (the writer's standard
@@ -387,7 +198,7 @@ fn prepare[&h, &b](heap: &!h Heap, base: &b Dir) -> [heap, dir_read, dir_write, 
         DirOpened::Ok(opened) => {
             var held = opened;
             borrow held as &dir in {
-                errno = make(dir, "plain.txt", plain());
+                errno = judge.make(dir, "plain.txt", plain());
             }
             dir_close(held);
         }
@@ -402,7 +213,7 @@ fn prepare[&h, &b](heap: &!h Heap, base: &b Dir) -> [heap, dir_read, dir_write, 
         DirOpened::Ok(opened) => {
             var held = opened;
             borrow held as &work in {
-                errno = make(work, "input", writers());
+                errno = judge.make(work, "input", writers());
             }
             dir_close(held);
         }
@@ -564,16 +375,16 @@ fn wants_of[&h](heap: &!h Heap, k: int, errno_45: bool) -> [heap] buffer.Buffer 
 fn left[&h, &d](heap: &!h Heap, dir: &d Dir, k: int, why: buffer.Buffer) -> [heap, dir_read, file_read] buffer.Buffer {
     var b = why;
     if k == 0 {
-        b = check(heap, b, holds(heap, dir, "dest", creators()), "the creator's file was replaced");
+        b = judge.check(heap, b, judge.holds(heap, dir, "dest", creators()), "the creator's file was replaced");
     } else if k == 1 || k == 9 {
-        b = check(heap, b, holds(heap, dir, "dest", writers()), "dest does not hold the content");
+        b = judge.check(heap, b, judge.holds(heap, dir, "dest", writers()), "dest does not hold the content");
     } else {
-        b = check(heap, b, absent(heap, dir, "dest"), "dest was created");
+        b = judge.check(heap, b, judge.absent(dir, "dest"), "dest was created");
     }
     if k == 7 {
-        b = check(heap, b, holds(heap, dir, "plain.txt", writers()), "plain.txt was not replaced");
+        b = judge.check(heap, b, judge.holds(heap, dir, "plain.txt", writers()), "plain.txt was not replaced");
     } else {
-        b = check(heap, b, holds(heap, dir, "plain.txt", plain()), "plain.txt was changed");
+        b = judge.check(heap, b, judge.holds(heap, dir, "plain.txt", plain()), "plain.txt was changed");
     }
     return no_temporary(heap, dir, b);
 }
@@ -590,7 +401,7 @@ fn once[&h, &x, &c, &w, &d, &g, &s](heap: &!h Heap, exec: &x Exec(""), clock: &c
         after = ended.after;
         var sound = false;
         borrow w as &r in {
-            sound = size_of(r) == 0;
+            sound = judge.size_of(r) == 0;
         }
         borrow out as &o in {
             // A writer that did not start, or a race that was not made, says nothing about `write`: that problem is
@@ -598,7 +409,7 @@ fn once[&h, &x, &c, &w, &d, &g, &s](heap: &!h Heap, exec: &x Exec(""), clock: &c
             if sound {
                 let wants = wants_of(heap, k, k == 10 && bytes.find(buffer.bytes(o), "\"errno\":45") >= 0);
                 borrow wants as &e in {
-                    w = answered(heap, w, ended, buffer.bytes(o), code_of(k), keys_of(k), buffer.bytes(e));
+                    w = judge.answered(heap, w, ended.code, buffer.bytes(o), code_of(k), keys_of(k), buffer.bytes(e));
                 }
                 buffer.drop(heap, wants);
                 w = left(heap, dir, k, w);
@@ -608,10 +419,10 @@ fn once[&h, &x, &c, &w, &d, &g, &s](heap: &!h Heap, exec: &x Exec(""), clock: &c
             }
             var bad = false;
             borrow w as &r in {
-                bad = size_of(r) > 0;
+                bad = judge.size_of(r) > 0;
             }
             if bad {
-                w = problem(heap, w, "the writer printed: ", buffer.bytes(o));
+                w = judge.problem(heap, w, "the writer printed: ", buffer.bytes(o));
             }
         }
         buffer.drop(heap, out);
@@ -622,14 +433,14 @@ fn once[&h, &x, &c, &w, &d, &g, &s](heap: &!h Heap, exec: &x Exec(""), clock: &c
 
 // The second half of the last case: on the same filesystem a taken name is the look's conflict, and is not touched.
 fn taken[&h, &x, &c, &w, &d, &g, &s](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, work: &w Dir, dir: &d Dir, build: &g [byte], strace: &s [byte], why: buffer.Buffer) -> [heap, exec(""), clock, poll, dir_read, dir_write, file_read, file_write] buffer.Buffer {
-    var w = check(heap, why, make(dir, "dest", "taken\n") == 0, "dest could not be made for the second half");
+    var w = judge.check(heap, why, judge.make(dir, "dest", "taken\n") == 0, "dest could not be made for the second half");
     let (out, ended, made) = run(heap, exec, clock, work, dir, build, strace, "", "--create\n--stdin\ndest", "", w);
     w = made;
     borrow out as &o in {
-        w = answered(heap, w, ended, buffer.bytes(o), 5, "ok\nerror/rule", "false\n\"conflict.exists\"");
+        w = judge.answered(heap, w, ended.code, buffer.bytes(o), 5, "ok\nerror/rule", "false\n\"conflict.exists\"");
     }
     buffer.drop(heap, out);
-    w = check(heap, w, holds(heap, dir, "dest", "taken\n"), "the taken file was changed");
+    w = judge.check(heap, w, judge.holds(heap, dir, "dest", "taken\n"), "the taken file was changed");
     return no_temporary(heap, dir, w);
 }
 
@@ -638,18 +449,18 @@ fn in_scratch[&h, &x, &c, &b, &g, &s](heap: &!h Heap, exec: &x Exec(""), clock: 
     var w = why;
     var after = 0;
     if prepare(heap, base) != 0 {
-        return (problem(heap, w, "the scratch directory could not be made", ""), 0);
+        return (judge.problem(heap, w, "the scratch directory could not be made", ""), 0);
     }
     match dirs.enter(base, scratch()) {
         DirOpened::Failed(errno) => {
-            w = problem(heap, w, "the scratch directory could not be opened", "");
+            w = judge.problem(heap, w, "the scratch directory could not be opened", "");
         }
         DirOpened::Ok(opened) => {
             var held = opened;
             borrow held as &work in {
                 match dirs.enter(work, "root") {
                     DirOpened::Failed(errno) => {
-                        w = problem(heap, w, "the scratch root could not be opened", "");
+                        w = judge.problem(heap, w, "the scratch root could not be opened", "");
                     }
                     DirOpened::Ok(inner) => {
                         var root = inner;
@@ -687,7 +498,7 @@ fn run_case[&h, &x, &c, &b, &g, &i, &s, &u](heap: &!h Heap, exec: &x Exec(""), c
         times = races();
     }
     var why = buffer.empty(heap, 256);
-    var least = patience();
+    var least = judge.patience();
     var failed = false;
     var t = 0;
     while t < times && failed == false {
@@ -695,7 +506,7 @@ fn run_case[&h, &x, &c, &b, &g, &i, &s, &u](heap: &!h Heap, exec: &x Exec(""), c
         why = w;
         least = math_min(least, after);
         borrow why as &r in {
-            failed = size_of(r) > 0;
+            failed = judge.size_of(r) > 0;
         }
         t = t + 1;
     }

@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
 """Mutation check of `move` (docs/next-tools.md §4): each mutant is tools/move/move.cho with
-one deliberate defect, rebuilt, and run against `test_move` and `test_rules`. A mutant is
-killed when a test fails. The file is restored after every mutant, whatever happens.
+one deliberate defect, rebuilt, and run against `tests/conformance/move.cho` (built once, from the
+unmutated sources) and `test_rules`. A mutant is killed when a test fails. The file is restored after
+every mutant, whatever happens.
 
     python3 scripts/move_mutants.py [name-substring ...]
 
 Run where the pinned compiler is (`cancho` on PATH, or CANCHO), on Linux with strace: the replacing
-rename, the unmapped EEXIST and the unmapped 95 are killed by tests that inject the kernel's answer or
-delay the rename under strace, and the unmapped 45 (macOS's ENOTSUP) only by `UnsupportedFilesystem`,
-with CANCHO_RENAME_UNSUPPORTED_DIR naming a directory on ExFAT (a disk image on a Mac). Exit status 1 if one survives.
+rename, the unmapped EEXIST and the unmapped errnos are killed by cases that inject the kernel's answer or
+hold the rename under strace. The unmapped 45 (macOS's ENOTSUP) is killed on Linux by the injected EL2NSYNC,
+which is 45 there. Exit status 1 if one survives.
 """
 import os
 import pathlib
+import shutil
 import signal
 import subprocess
 import sys
@@ -19,6 +21,7 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "tools" / "move" / "move.cho"
 COMPILER = os.environ.get("CANCHO", "cancho")
+JUDGE = ROOT / "build" / "dev" / "move"
 
 # (name, the text replaced, its replacement): each `old` occurs exactly once.
 MUTANTS = [
@@ -57,11 +60,21 @@ def restore(*_):
     SOURCE.write_text(original)
 
 
+def build_judge():
+    """tests/conformance/move.cho, built before anything is mutated."""
+    JUDGE.parent.mkdir(parents=True, exist_ok=True)
+    sources = ["tests/conformance/move.cho", *sorted(str(p.relative_to(ROOT)) for d in ("dev/lib", "contract") for p in (ROOT / d).glob("*.cho"))]
+    subprocess.run([COMPILER, "build", *sources, "--std", "-o", str(JUDGE)], cwd=ROOT, check=True)
+
+
 def build_and_test():
     b = subprocess.run([COMPILER, "build", "--bin", "move"], cwd=ROOT, capture_output=True, text=True)
     if b.returncode:
         return "does not build", b.stderr.strip()[:140]
-    p = subprocess.run([sys.executable, "-W", "ignore", "-m", "unittest", "test_move", "test_rules"], cwd=ROOT / "tests" / "conformance",
+    m = subprocess.run([str(JUDGE), "--build", str(ROOT / "build"), "--strace", shutil.which("strace") or ""], cwd=ROOT, capture_output=True, text=True, timeout=1800)
+    if m.returncode:
+        return "killed", ", ".join(l.split(" ")[1] for l in m.stdout.splitlines() if l.endswith("... FAILED")) or m.stderr.strip()[:140]
+    p = subprocess.run([sys.executable, "-W", "ignore", "-m", "unittest", "test_rules"], cwd=ROOT / "tests" / "conformance",
                        capture_output=True, text=True, timeout=900)
     failed = sorted({l.split(" ")[1] for l in (p.stdout + p.stderr).splitlines() if l.startswith(("FAIL:", "ERROR:"))})
     return ("killed" if p.returncode else "SURVIVED"), ", ".join(failed[:3])
@@ -70,6 +83,7 @@ def build_and_test():
 def main():
     signal.signal(signal.SIGTERM, lambda *a: (restore(), sys.exit(143)))
     wanted = sys.argv[1:]
+    build_judge()
     chosen = [m for m in MUTANTS if not wanted or any(w in m[0] for w in wanted)]
     verdict, _ = build_and_test()
     print("unmutated:", "pass" if verdict == "SURVIVED" else verdict, flush=True)
@@ -89,6 +103,7 @@ def main():
         if verdict != "killed":
             survivors.append(name)
     assert SOURCE.read_text() == original
+    subprocess.run([COMPILER, "build", "--bin", "move"], cwd=ROOT, capture_output=True)  # leave build/ as the source is
     print("%d of %d killed" % (len(chosen) - len(survivors), len(chosen)))
     return 1 if survivors else 0
 

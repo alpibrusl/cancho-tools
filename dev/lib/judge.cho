@@ -1,0 +1,272 @@
+edition 12;
+module dev.judge;
+
+import std.buffer;
+import std.bytes;
+import std.dirs;
+import std.process;
+import dev.devio;
+import dev.devtool;
+import dev.pyjson;
+import dev.race;
+
+// `dev.judge` -- what the conformance tests written in cancho share (`tests/conformance/write_create.cho` and
+// `tests/conformance/move.cho`): a list of problems, the files a case makes and looks at, and a built tool run as a
+// process, alone or beside something else, and judged by its exit status and the JSON it prints.
+
+// ---- problems ------------------------------------------------------------------
+
+// `why` with one more problem, a line of its own. A case passes when it ends with none.
+pub fn problem[&h, &a, &b](heap: &!h Heap, why: buffer.Buffer, first: &a [byte], second: &b [byte]) -> [heap] buffer.Buffer {
+    var w = buffer.append(heap, why, "    ");
+    w = buffer.append(heap, w, first);
+    w = buffer.append(heap, w, second);
+    return buffer.push(heap, w, byte_of('\n'));
+}
+
+pub fn check[&h, &a](heap: &!h Heap, why: buffer.Buffer, holds: bool, text: &a [byte]) -> [heap] buffer.Buffer {
+    if holds {
+        return why;
+    }
+    return problem(heap, why, text, "");
+}
+
+// The size of `why`: 0 when there is no problem yet.
+pub fn size_of[&w](why: &w buffer.Buffer) -> [] int {
+    return buffer.size(why);
+}
+
+// ---- files ---------------------------------------------------------------------
+
+// Make `name` beneath `dir` with O_CREAT|O_EXCL and write `data`: 0 or an errno. Not `dev.devio.write_file`, which
+// is the contract's own atomic replace: a creator takes no lock and uses nothing of the code under test.
+pub fn make[&d, &n, &x](dir: &d Dir, name: &n [byte], data: &x [byte]) -> [dir_write, file_write] int {
+    var errno = 0;
+    match dir_open_new(dir, name) {
+        Opened::Failed(reason) => {
+            return reason;
+        }
+        Opened::Ok(opened) => {
+            var file = opened;
+            borrow mut file as &!f in {
+                var at = 0;
+                while at < len(data) && errno == 0 {
+                    match file_write(f, data[at..len(data)]) {
+                        Done::Ok(n) => {
+                            at = at + n;
+                        }
+                        Done::Failed(reason) => {
+                            errno = reason;
+                        }
+                    }
+                }
+            }
+            file_close(file);
+        }
+    }
+    return errno;
+}
+
+// Does the file `path` hold exactly `want`?
+pub fn holds[&h, &d, &n, &w](heap: &!h Heap, dir: &d Dir, path: &n [byte], want: &w [byte]) -> [heap, dir_read, file_read] bool {
+    let (data, errno) = devio.read_file(heap, dir, path);
+    var same = false;
+    borrow data as &b in {
+        same = errno == 0 && bytes.equal(buffer.bytes(b), want);
+    }
+    buffer.drop(heap, data);
+    return same;
+}
+
+// What is called `name` in `dir` (a `std.dirs` kind; a link is a link), or -1 when there is nothing.
+pub fn kind_at[&d, &n](dir: &d Dir, name: &n [byte]) -> [dir_read] int {
+    match dir_stat(dir, name) {
+        DirStat::Ok(found, size, seconds) => {
+            return found;
+        }
+        DirStat::Failed(errno) => {
+            if errno == 2 {
+                return 0 - 1;
+            }
+            return 0 - 2;
+        }
+    }
+}
+
+// Is there nothing called `name`?
+pub fn absent[&d, &n](dir: &d Dir, name: &n [byte]) -> [dir_read] bool {
+    return kind_at(dir, name) == 0 - 1;
+}
+
+// ---- processes -----------------------------------------------------------------
+
+// The longest a tool may run, and the longest a creator waits for its moment, in milliseconds. A tool that is still
+// running then is killed, which no case expects.
+pub fn patience() -> [] int {
+    return 60000;
+}
+
+// `strace`'s arguments before the program's, `\n`-joined and ending in one: `trace` is the list of system calls, what
+// it sees goes to `log`, and `inject` ("" for nothing) is done to them.
+pub fn traced[&h, &l, &t, &i](heap: &!h Heap, list: buffer.Buffer, log: &l [byte], trace: &t [byte], inject: &i [byte]) -> [heap] buffer.Buffer {
+    var b = buffer.append(heap, list, "-f\n-qq\n-o\n");
+    b = buffer.append(heap, b, log);
+    b = buffer.append(heap, b, "\n-e\ntrace=");
+    b = buffer.append(heap, b, trace);
+    if len(inject) > 0 {
+        b = buffer.append(heap, b, "\n-e\ninject=");
+        b = buffer.append(heap, b, inject);
+    }
+    return buffer.push(heap, b, byte_of('\n'));
+}
+
+// A process that was started, with the parent's ends of its standard input and output.
+pub enum Started {
+    Ok(Child, Pipe, Pipe),
+    Failed(int),
+}
+
+// Let go of `started` without its output: its pipes are closed, and it is waited for.
+pub fn drop(started: Started) -> [] int {
+    match started {
+        Started::Failed(errno) => {
+            return errno;
+        }
+        Started::Ok(child, to_child, from_child) => {
+            process.close(to_child, from_child);
+            child_wait(child);
+            return 0;
+        }
+    }
+}
+
+// Start `program` with the `\n`-joined `args` in `work`, with the file `input` beneath `work` on its standard input
+// (nothing when `input` is ""). The input is a file, so that the process sees its end whatever the test is doing.
+pub fn start[&h, &x, &w, &p, &a, &n](heap: &!h Heap, exec: &x Exec(""), work: &w Dir, program: &p [byte], args: &a [byte], input: &n [byte]) -> [heap, exec(""), dir_read] Started {
+    let (argv, ok) = race.argv_of(heap, args);
+    var started = Started::Failed(22);
+    borrow argv as &v in {
+        if ok {
+            drop(started);
+            started = with_channels(exec, work, program, process.list(v), input);
+        }
+    }
+    process.drop(heap, argv);
+    return started;
+}
+
+fn with_channels[&x, &w, &p, &v, &n](exec: &x Exec(""), work: &w Dir, program: &p [byte], argv: &v [byte], input: &n [byte]) -> [exec(""), dir_read] Started {
+    match process.channels() {
+        process.Channels::Failed(errno) => {
+            return Started::Failed(errno);
+        }
+        process.Channels::Ok(to_child, child_in, from_child, child_out) => {
+            // `capture` wants a channel for the input all the same, and closes it.
+            child_end_close(child_in);
+            match spawned(exec, work, program, argv, input, child_out) {
+                Spawned::Failed(errno) => {
+                    process.close(to_child, from_child);
+                    return Started::Failed(errno);
+                }
+                Spawned::Ok(child) => {
+                    return Started::Ok(child, to_child, from_child);
+                }
+            }
+        }
+    }
+}
+
+fn spawned[&x, &w, &p, &v, &n](exec: &x Exec(""), work: &w Dir, program: &p [byte], argv: &v [byte], input: &n [byte], out: ChildEnd) -> [exec(""), dir_read] Spawned {
+    if len(input) == 0 {
+        return exec_spawn_in(exec, work, program, argv, "", Stdio::Null, Stdio::Pipe(out), Stdio::Null);
+    }
+    match dir_open_read(work, input) {
+        Opened::Failed(errno) => {
+            child_end_close(out);
+            return Spawned::Failed(errno);
+        }
+        Opened::Ok(file) => {
+            return exec_spawn_in(exec, work, program, argv, "", Stdio::File(file), Stdio::Pipe(out), Stdio::Null);
+        }
+    }
+}
+
+// Wait for a process that was started: what it printed, and its exit status (-1 not started, -2 killed, timed out,
+// or printed too much).
+pub fn finish[&h, &c](heap: &!h Heap, clock: &c Clock, started: Started) -> [heap, clock, poll] (buffer.Buffer, int) {
+    match started {
+        Started::Failed(errno) => {
+            return (buffer.empty(heap, 1), 0 - 1);
+        }
+        Started::Ok(child, to_child, from_child) => {
+            let (out, ran) = process.capture(heap, clock, child, to_child, from_child, "", devio.most_bytes(), patience());
+            var code = 0 - 2;
+            match ran {
+                process.Ran::Code(n) => {
+                    code = n;
+                }
+                process.Ran::Signaled(n) => {
+                }
+                process.Ran::TimedOut => {
+                }
+                process.Ran::TooMuch => {
+                }
+                process.Ran::Failed(n) => {
+                }
+            }
+            return (out, code);
+        }
+    }
+}
+
+// Sleep `ms` milliseconds: a poller with nothing in it.
+pub fn nap(ms: int) -> [poll] int {
+    match poller_new() {
+        Polling::Failed(errno) => {
+            return errno;
+        }
+        Polling::Ok(made) => {
+            var poller = made;
+            region r {
+                let events = alloc_slice[r](2, 0);
+                borrow mut poller as &!p in {
+                    poller_wait(p, events, ms);
+                }
+            }
+            poller_close(poller);
+            return 0;
+        }
+    }
+}
+
+// ---- answers -------------------------------------------------------------------
+
+// `why`, and a problem unless the tool ended with `code` (it ended with `ended`) and printed one JSON document whose
+// members `keys` (`\n`-joined, each a `/`-joined path) are `wants` (`\n`-joined, as JSON).
+pub fn answered[&h, &o, &k, &w](heap: &!h Heap, why: buffer.Buffer, ended: int, out: &o [byte], code: int, keys: &k [byte], wants: &w [byte]) -> [heap] buffer.Buffer {
+    var b = check(heap, why, ended == code, "the exit status is not the one expected");
+    b = check(heap, b, devtool.entries(keys) == devtool.entries(wants), "the case names a different number of members and values");
+    let (tape, parsed) = devtool.tape_of(heap, out);
+    if parsed {
+        borrow tape as &t in {
+            var k = 0;
+            while k < devtool.entries(keys) {
+                let key = devtool.entry(keys, k);
+                let (value, ok) = race.value_at(heap, buffer.empty(heap, 128), out, contents(t), key, pyjson.ascii());
+                var same = false;
+                borrow value as &v in {
+                    same = ok && bytes.equal(buffer.bytes(v), devtool.entry(wants, k));
+                }
+                buffer.drop(heap, value);
+                if same == false {
+                    b = problem(heap, b, "not as expected: ", key);
+                }
+                k = k + 1;
+            }
+        }
+    } else {
+        b = problem(heap, b, "the output is not one JSON document", "");
+    }
+    unbox_slice(heap, tape);
+    return b;
+}

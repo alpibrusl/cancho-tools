@@ -24,7 +24,7 @@ edition 7;
 //   The look under the lock stays, but only for what the kernel cannot give:
 //   the refusal before anything is attempted (`--dry-run` makes no mutating
 //   call), and the landed-retry of `--if-sha256`. Two toolbox processes also
-//   cannot interleave there (`tests/conformance/test_move.py`). A filesystem
+//   cannot interleave there (`tests/conformance/move.cho`). A filesystem
 //   that cannot refuse atomically (NFS, ntfs-3g and ExFAT answer so for a free
 //   name) is `io.rename-unsupported`: the tool never falls back to a replacing rename.
 // * **`--if-sha256`** says the file is what the caller read

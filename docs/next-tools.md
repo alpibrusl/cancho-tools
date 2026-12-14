@@ -6,7 +6,7 @@
 > The live part of this document is §3. Sections 4 and 5 are kept, with their measured history and
 > with the status statements brought up to date (each says which PR is the evidence); the
 > section numbers are unchanged because source comments and tests cite them (`tools/move/move.cho`,
-> `scripts/move_race.py`, `scripts/package.py`, `tests/conformance/test_move.py`).
+> `scripts/move_race.py`, `scripts/package.py`, `tests/conformance/move.cho`).
 > A claim below is either measured, with where, or marked **open**, with what would settle it.
 > **Ported** from the draft PR #23 (written before the rename to cancho); what was corrected in the
 > port is listed in §9, so the history in the file is not rewritten silently.

@@ -1,0 +1,1539 @@
+edition 12;
+module tests.move;
+
+import std.buffer;
+import std.bytes;
+import std.dirs;
+import std.io;
+import dev.devio;
+import dev.devtool;
+import dev.judge;
+import dev.race;
+
+// `tests/conformance/move` -- `move`'s own gates (docs/next-tools.md §4): what makes a rename a tool and not `mv`.
+// The built tools are run as processes and judged from outside: exit status, the JSON printed, the files on disk.
+//
+//     build/dev/move --build "$PWD/build" --strace "$(command -v strace)"
+//     build/dev/move --build "$PWD/build" --unsupported /mnt/exfat   # and a real filesystem without the flag
+//
+// * M5, differential: for every name worth testing, `move` leaves the directory as `mv -n` does (the one place the
+//   two should agree).
+// * M7, as the writers': a dry run makes no mutating call (under `strace`, with a positive control), a second apply
+//   leaves the same state, nothing is replaced, and of movers racing for one name exactly one wins.
+// * M8, confinement: a link is renamed as itself and its target is never touched; a link in a *directory* of the path
+//   is refused, never followed.
+// * The rename itself refuses a name taken after the look (`dir_rename_new`: `RENAME_NOREPLACE`/`RENAME_EXCL`): a
+//   creator that takes no lock and arrives while the rename is held loses nothing, and the kernel's answers are
+//   mapped, by injecting them under `strace` because CI has no filesystem that lacks the flag. The rate of the loss
+//   with a replacing rename, at a random arrival, is measured by `scripts/move_race.py`.
+//
+// HOW THE RACE WITH A CREATOR IS MADE CERTAIN. `strace` holds the mover at the entry of its rename for a second, and
+// logs its looks (`newfstatat`/`statx`), a line for each once it has been answered. The creator waits for the line
+// that says `dest` was not there, then makes `dest` with O_EXCL: that this succeeds says the rename had not run. A
+// race that did not land there is a failure with its own words ("the race was not made"), never a pass.
+// The races of two tools for one name are run as they fall, because whatever the order exactly one may win; but a window
+// of a few microseconds is hardly ever hit, so in the first of them the mover is held like that too, and the other tool
+// starts while it holds the locks. See `sidecars` for what these races leave out on a Mac.
+//
+// A program has no environment, so `strace` and the filesystem are arguments. Without `--strace` (a Mac has none) the
+// cases that need it are skipped, and without `--unsupported` its case is; each skip is a line of the output. `mv` and
+// `mkfifo` are found by `/usr/bin/env`. Run in the repository's root; the scratch directory is `.move.tmp` beneath
+// `build/` (or beneath the `--unsupported` directory), removed before and after each case. Exit: 0 no case failed;
+// 1 one did; 2 bad usage.
+
+fn scratch() -> [] &static [byte] {
+    return ".move.tmp";
+}
+
+// The system calls of a mover that the creator and the injections need: its looks and its rename.
+fn looks_and_renames() -> [] &static [byte] {
+    return "renameat,renameat2,newfstatat,statx";
+}
+
+// How many times the cases that race are run.
+fn creator_races() -> [] int {
+    return 20;
+}
+
+fn tool_races() -> [] int {
+    return 200;
+}
+
+// ---- what a scratch directory holds --------------------------------------------
+
+fn files() -> [] &static [byte] {
+    return "plain.txt\ncrlf.txt\nno-newline.txt\nnul.bin\nlatin1.txt\nempty.txt\nlong.txt\ndoc.json\nbad.json\nwords.txt\nfields.csv";
+}
+
+// `plain.txt`, and SHA-256s from `shasum -a 256`, not from the code under test.
+fn plain() -> [] &static [byte] {
+    return "alpha\nbeta gamma\nGAMMA delta\nepsilon\n";
+}
+
+fn plain_hash() -> [] &static [byte] {
+    return "c2de60cad679108f4c1b59aa298dbd2482f07a0897c3dd1279f4830e68522f4d";
+}
+
+fn plain_tomb() -> [] &static [byte] {
+    return ".plain.txt.removed-c2de60ca";
+}
+
+// Of the one byte `x`.
+fn x_hash() -> [] &static [byte] {
+    return "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881";
+}
+
+fn no_hash() -> [] &static [byte] {
+    return "0000000000000000000000000000000000000000000000000000000000000000";
+}
+
+// `b` with `n` times `c`.
+fn repeated[&h](heap: &!h Heap, b: buffer.Buffer, c: int, n: int) -> [heap] buffer.Buffer {
+    var out = b;
+    var i = 0;
+    while i < n {
+        out = buffer.push(heap, out, byte_of(c));
+        i = i + 1;
+    }
+    return out;
+}
+
+// The content of entry `i` of `files()`.
+fn content_of[&h](heap: &!h Heap, i: int) -> [heap] buffer.Buffer {
+    var b = buffer.empty(heap, 64);
+    if i == 0 {
+        return buffer.append(heap, b, plain());
+    }
+    if i == 1 {
+        return buffer.append(heap, b, "one\r\ntwo gamma\r\nthree\r\n");
+    }
+    if i == 2 {
+        return buffer.append(heap, b, "first\nlast gamma");
+    }
+    if i == 3 {
+        b = buffer.push(heap, buffer.append(heap, b, "head"), byte_of(0));
+        b = buffer.push(heap, buffer.append(heap, b, "gamma\nnext"), byte_of(0));
+        return buffer.append(heap, b, "\n");
+    }
+    if i == 4 {
+        b = buffer.push(heap, buffer.append(heap, b, "caf"), byte_of(233));
+        b = buffer.push(heap, buffer.append(heap, b, " gamma\n"), byte_of(255));
+        return buffer.append(heap, buffer.push(heap, b, byte_of(254)), "\n");
+    }
+    if i == 6 {
+        b = repeated(heap, buffer.append(heap, b, "short\n"), 'g', 5000);
+        return buffer.append(heap, b, " gamma\nend\n");
+    }
+    if i == 7 {
+        return buffer.append(heap, b, "{\"a\":[1,2.50,{\"b\":\"x\\u00e9\"}],\"c~d\":{\"e/f\":null},\"t\":true,\"s\":\"text\"}");
+    }
+    if i == 8 {
+        return buffer.append(heap, b, "{\"a\":1,}");
+    }
+    if i == 9 {
+        return buffer.append(heap, b, "b\na\nb\nc\na\nb\n");
+    }
+    if i == 10 {
+        return buffer.append(heap, b, "x,1\ny,2\nx,3\nnofield\n");
+    }
+    return b;
+}
+
+// Make `name` beneath `dir` holding `data`, as one directory of a path that is made for it. 0 or an errno.
+fn made_in[&d, &p, &n, &x](dir: &d Dir, path: &p [byte], name: &n [byte], data: &x [byte]) -> [dir_read, dir_write, file_write] int {
+    match race.made(dir, path) {
+        DirOpened::Failed(errno) => {
+            return errno;
+        }
+        DirOpened::Ok(opened) => {
+            var held = opened;
+            var errno = 0;
+            borrow held as &d in {
+                errno = judge.make(d, name, data);
+            }
+            dir_close(held);
+            return errno;
+        }
+    }
+}
+
+// A link `name` to `target`: 0 or an errno.
+fn link[&d, &n, &t](dir: &d Dir, name: &n [byte], target: &t [byte]) -> [dir_symlink] int {
+    match dir_symlink(dir, name, target) {
+        Done::Ok(n) => {
+            return 0;
+        }
+        Done::Failed(errno) => {
+            return errno;
+        }
+    }
+}
+
+// Fill a root: the files, `sub/inner.txt`, and unless `outside` is "" the links `link.txt` and `dirlink` to what is
+// outside it.
+fn fill[&h, &d, &o](heap: &!h Heap, dir: &d Dir, outside: &o [byte]) -> [heap, dir_read, dir_write, file_write, dir_symlink] int {
+    var errno = 0;
+    var i = 0;
+    while i < devtool.entries(files()) && errno == 0 {
+        let data = content_of(heap, i);
+        borrow data as &b in {
+            errno = judge.make(dir, devtool.entry(files(), i), buffer.bytes(b));
+        }
+        buffer.drop(heap, data);
+        i = i + 1;
+    }
+    if errno == 0 {
+        errno = made_in(dir, "sub", "inner.txt", "inner gamma\n");
+    }
+    if errno == 0 && len(outside) > 0 {
+        errno = link(dir, "dirlink", outside);
+        let secret = buffer.append(heap, buffer.append(heap, buffer.empty(heap, 256), outside), "/secret.txt");
+        borrow secret as &s in {
+            if errno == 0 {
+                errno = link(dir, "link.txt", buffer.bytes(s));
+            }
+        }
+        buffer.drop(heap, secret);
+    }
+    return errno;
+}
+
+// `fill` of the directory `path` beneath `work`, which is made.
+fn filled[&h, &w, &p, &o](heap: &!h Heap, work: &w Dir, path: &p [byte], outside: &o [byte]) -> [heap, dir_read, dir_write, file_write, dir_symlink] int {
+    match race.made(work, path) {
+        DirOpened::Failed(errno) => {
+            return errno;
+        }
+        DirOpened::Ok(opened) => {
+            var held = opened;
+            var errno = 0;
+            borrow held as &d in {
+                errno = fill(heap, d, outside);
+            }
+            dir_close(held);
+            return errno;
+        }
+    }
+}
+
+// The scratch directory: `fx/root` (the tool's --root), `fx/outside/secret.txt`, `twin` (the same files, for `mv`) and
+// `input` (what `write` reads). `base` is its absolute path; a filesystem of `--unsupported` gets no links.
+fn prepare[&h, &w, &b](heap: &!h Heap, work: &w Dir, base: &b [byte], links: bool) -> [heap, dir_read, dir_write, file_write, dir_symlink] int {
+    var errno = judge.make(work, "input", "written\n");
+    if errno == 0 {
+        errno = made_in(work, "fx/outside", "secret.txt", "secret gamma outside\n");
+    }
+    var outside = buffer.empty(heap, 256);
+    if links {
+        outside = buffer.append(heap, buffer.append(heap, outside, base), "/fx/outside");
+    }
+    borrow outside as &o in {
+        if errno == 0 {
+            errno = filled(heap, work, "fx/root", buffer.bytes(o));
+        }
+        if errno == 0 {
+            errno = filled(heap, work, "twin", buffer.bytes(o));
+        }
+    }
+    buffer.drop(heap, outside);
+    return errno;
+}
+
+// ---- a directory as one value --------------------------------------------------
+
+// Everything beneath `dir`, appended to `out`: each name with its kind, and a file's bytes, a link's target or a
+// directory's own entries. Without `locks`, the lock sidecars are left out. What cannot be read is written so, and
+// makes the value equal to none without it.
+fn tree[&h, &d](heap: &!h Heap, dir: &d Dir, locks: bool, out: buffer.Buffer) -> [heap, dir_read, file_read] buffer.Buffer {
+    let names = dirs.list(heap, dir, 10000);
+    var b = out;
+    borrow names as &n in {
+        if dirs.failed(n) != 0 || dirs.truncated(n) {
+            b = buffer.append(heap, b, "(not listed)");
+        }
+        var i = 0;
+        while i < dirs.count(n) {
+            let name = dirs.name(n, i);
+            if locks || bytes.ends_with(name, ".cancho-lock") == false {
+                let kind = judge.kind_at(dir, name);
+                b = buffer.push_nat(heap, b, kind + 2);
+                b = buffer.push(heap, buffer.append(heap, b, name), byte_of(0));
+                if kind == dirs.kind_file() {
+                    b = with_file(heap, dir, name, b);
+                } else if kind == dirs.kind_link() {
+                    b = with_target(heap, dir, name, b);
+                } else if kind == dirs.kind_directory() {
+                    b = with_entries(heap, dir, name, locks, b);
+                }
+            }
+            i = i + 1;
+        }
+    }
+    dirs.drop(heap, names);
+    return b;
+}
+
+fn with_file[&h, &d, &n](heap: &!h Heap, dir: &d Dir, name: &n [byte], out: buffer.Buffer) -> [heap, dir_read, file_read] buffer.Buffer {
+    let (data, errno) = devio.read_file(heap, dir, name);
+    var b = out;
+    borrow data as &x in {
+        // Its size first, so that no content can look like the next entry.
+        b = buffer.push(heap, buffer.push_nat(heap, b, buffer.size(x)), byte_of(0));
+        b = buffer.append(heap, b, buffer.bytes(x));
+    }
+    buffer.drop(heap, data);
+    if errno != 0 {
+        b = buffer.append(heap, b, "(not read)");
+    }
+    return b;
+}
+
+fn with_target[&h, &d, &n](heap: &!h Heap, dir: &d Dir, name: &n [byte], out: buffer.Buffer) -> [heap, dir_read] buffer.Buffer {
+    var b = out;
+    region r {
+        let target = alloc_slice[r](4096, byte_of(0));
+        match dir_readlink(dir, name, target) {
+            Done::Ok(n) => {
+                b = buffer.append(heap, b, target[0..n]);
+            }
+            Done::Failed(errno) => {
+                b = buffer.append(heap, b, "(not read)");
+            }
+        }
+    }
+    return buffer.push(heap, b, byte_of(0));
+}
+
+fn with_entries[&h, &d, &n](heap: &!h Heap, dir: &d Dir, name: &n [byte], locks: bool, out: buffer.Buffer) -> [heap, dir_read, file_read] buffer.Buffer {
+    var b = buffer.push(heap, out, byte_of('('));
+    match dirs.enter(dir, name) {
+        DirOpened::Failed(errno) => {
+            b = buffer.append(heap, b, "(not entered)");
+        }
+        DirOpened::Ok(opened) => {
+            var held = opened;
+            borrow held as &d in {
+                b = tree(heap, d, locks, b);
+            }
+            dir_close(held);
+        }
+    }
+    return buffer.push(heap, b, byte_of(')'));
+}
+
+// `tree` of the directory `path` beneath `work`.
+fn state[&h, &w, &p](heap: &!h Heap, work: &w Dir, path: &p [byte], locks: bool) -> [heap, dir_read, file_read] buffer.Buffer {
+    return with_entries(heap, work, path, locks, buffer.empty(heap, 16384));
+}
+
+// `why`, and the problem `text` unless `path` is still `before` (which is dropped).
+fn still[&h, &w, &p, &t](heap: &!h Heap, work: &w Dir, path: &p [byte], locks: bool, before: buffer.Buffer, why: buffer.Buffer, text: &t [byte]) -> [heap, dir_read, file_read] buffer.Buffer {
+    let after = state(heap, work, path, locks);
+    var same = false;
+    borrow before as &b in {
+        borrow after as &a in {
+            same = bytes.equal(buffer.bytes(b), buffer.bytes(a));
+        }
+    }
+    buffer.drop(heap, before);
+    buffer.drop(heap, after);
+    return judge.check(heap, why, same, text);
+}
+
+// ---- running the tools ---------------------------------------------------------
+
+// What a case is given, `\n`-joined: the directory of the built tools, `strace`, and the scratch directory's absolute
+// path.
+fn build_of[&s](setup: &s [byte]) -> [] &s [byte] {
+    return devtool.entry(setup, 0);
+}
+
+fn strace_of[&s](setup: &s [byte]) -> [] &s [byte] {
+    return devtool.entry(setup, 1);
+}
+
+fn base_of[&s](setup: &s [byte]) -> [] &s [byte] {
+    return devtool.entry(setup, 2);
+}
+
+// Start the built tool `name` with `--root .../fx/root` and the `\n`-joined `args`, in the scratch directory. With
+// `trace` not "", under `strace`, logging to `trace` there, with `inject` done to its system calls.
+fn start[&h, &x, &w, &s, &n, &t, &i, &a, &f](heap: &!h Heap, exec: &x Exec(""), work: &w Dir, setup: &s [byte], name: &n [byte], trace: &t [byte], inject: &i [byte], args: &a [byte], input: &f [byte]) -> [heap, exec(""), dir_read] judge.Started {
+    var tool = buffer.append(heap, buffer.empty(heap, 256), build_of(setup));
+    tool = buffer.append(heap, buffer.append(heap, tool, "/"), name);
+    var program = buffer.empty(heap, 256);
+    var list = buffer.empty(heap, 1024);
+    borrow tool as &t in {
+        if len(trace) > 0 {
+            program = buffer.append(heap, program, strace_of(setup));
+            list = judge.traced(heap, list, "trace", trace, inject);
+            list = buffer.append(heap, buffer.append(heap, list, buffer.bytes(t)), "\n");
+        } else {
+            program = buffer.append(heap, program, buffer.bytes(t));
+        }
+    }
+    buffer.drop(heap, tool);
+    list = buffer.append(heap, buffer.append(heap, list, "--root\n"), base_of(setup));
+    list = buffer.append(heap, buffer.append(heap, list, "/fx/root\n"), args);
+    var started = judge.Started::Failed(0);
+    borrow program as &p in {
+        borrow list as &l in {
+            judge.drop(started);
+            started = judge.start(heap, exec, work, buffer.bytes(p), buffer.bytes(l), input);
+        }
+    }
+    buffer.drop(heap, program);
+    buffer.drop(heap, list);
+    return started;
+}
+
+// Wait for a tool, and judge it: its exit status, and the members `keys` of its answer. When something is wrong, what
+// it printed is said too.
+fn ended[&h, &c, &k, &v](heap: &!h Heap, clock: &c Clock, started: judge.Started, code: int, keys: &k [byte], wants: &v [byte], why: buffer.Buffer) -> [heap, clock, poll] buffer.Buffer {
+    let (out, ran) = judge.finish(heap, clock, started);
+    var before = 0;
+    borrow why as &w in {
+        before = judge.size_of(w);
+    }
+    var b = why;
+    borrow out as &o in {
+        b = judge.answered(heap, b, ran, buffer.bytes(o), code, keys, wants);
+        var bad = false;
+        borrow b as &w in {
+            bad = judge.size_of(w) > before;
+        }
+        if bad {
+            b = judge.problem(heap, b, "the tool printed: ", buffer.bytes(o));
+        }
+    }
+    buffer.drop(heap, out);
+    return b;
+}
+
+// Run `move` with `args` to its end, and judge it.
+fn moves[&h, &x, &c, &w, &g, &a, &k, &v](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, work: &w Dir, setup: &g [byte], args: &a [byte], code: int, keys: &k [byte], wants: &v [byte], why: buffer.Buffer) -> [heap, exec(""), clock, poll, dir_read] buffer.Buffer {
+    return ended(heap, clock, start(heap, exec, work, setup, "move", "", "", args, ""), code, keys, wants, why);
+}
+
+// Run `move` with `args`, which must refuse with `code` and `rule` and leave every file, link and directory of `fx`
+// as it was (a lock sidecar may be made).
+fn refuses[&h, &x, &c, &w, &g, &a, &k](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, work: &w Dir, setup: &g [byte], args: &a [byte], code: int, rule: &k [byte], why: buffer.Buffer) -> [heap, exec(""), clock, poll, dir_read, file_read] buffer.Buffer {
+    let before = state(heap, work, "fx", false);
+    var wants = buffer.append(heap, buffer.empty(heap, 64), "false\n\"");
+    wants = buffer.append(heap, buffer.append(heap, wants, rule), "\"");
+    var b = why;
+    borrow wants as &v in {
+        b = moves(heap, exec, clock, work, setup, args, code, "ok\nerror/rule", buffer.bytes(v), b);
+    }
+    buffer.drop(heap, wants);
+    return still(heap, work, "fx", false, before, b, "a refused move changed something");
+}
+
+// Run a program of the system (`mv`, `mkfifo`) in `dir`: it must end with 0. `env` finds it, with the C library's own
+// path because it is given none.
+fn system[&h, &x, &c, &d, &a](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, dir: &d Dir, args: &a [byte], why: buffer.Buffer) -> [heap, exec(""), clock, poll, dir_read] buffer.Buffer {
+    let (out, code) = judge.finish(heap, clock, judge.start(heap, exec, dir, "/usr/bin/env", args, ""));
+    buffer.drop(heap, out);
+    if code != 0 {
+        return judge.problem(heap, why, "a program of the system failed: ", devtool.entry(args, 0));
+    }
+    return why;
+}
+
+// `system` in the directory `twin`.
+fn in_twin[&h, &x, &c, &w, &a](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, work: &w Dir, args: &a [byte], why: buffer.Buffer) -> [heap, exec(""), clock, poll, dir_read] buffer.Buffer {
+    var b = why;
+    match dirs.enter(work, "twin") {
+        DirOpened::Failed(errno) => {
+            b = judge.problem(heap, b, "twin cannot be opened", "");
+        }
+        DirOpened::Ok(opened) => {
+            var held = opened;
+            borrow held as &d in {
+                b = system(heap, exec, clock, d, args, b);
+            }
+            dir_close(held);
+        }
+    }
+    return b;
+}
+
+// `first`, a newline, `second`, ...: an argument list with one name put in it.
+fn listed[&h, &a, &b, &c](heap: &!h Heap, first: &a [byte], name: &b [byte], last: &c [byte]) -> [heap] buffer.Buffer {
+    let b = buffer.append(heap, buffer.empty(heap, 512), first);
+    return buffer.append(heap, buffer.append(heap, b, name), last);
+}
+
+// ---- M5: beside mv -------------------------------------------------------------
+
+// Names that break naive tools, and the names they are given: one pair a run of the case.
+fn olds() -> [] &static [byte] {
+    return "plain.new\nwith space.txt\n-dash.txt\nünïcode-日本.txt\nLONG\nUPPER.TXT\n.hidden\ntab\there";
+}
+
+fn news() -> [] &static [byte] {
+    return "renamed.txt\n-new.txt\nwith space 2\nü.txt";
+}
+
+fn pairs() -> [] int {
+    return devtool.entries(olds()) * devtool.entries(news());
+}
+
+fn the_directory_is_what_mv_leaves[&h, &x, &c, &w, &d, &s](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, work: &w Dir, dir: &d Dir, setup: &s [byte], t: int, why: buffer.Buffer) -> [heap, exec(""), clock, poll, dir_read, dir_write, file_read, file_write] buffer.Buffer {
+    let new = devtool.entry(news(), t % devtool.entries(news()));
+    var name = buffer.empty(heap, 256);
+    if bytes.equal(devtool.entry(olds(), t / devtool.entries(news())), "LONG") {
+        // The longest that can be locked: the sidecar's name is 12 bytes longer, 255.
+        name = repeated(heap, name, 'x', 243);
+    } else {
+        name = buffer.append(heap, name, devtool.entry(olds(), t / devtool.entries(news())));
+    }
+    var w = why;
+    borrow name as &o in {
+        let old = buffer.bytes(o);
+        w = judge.check(heap, w, judge.make(dir, old, old) == 0 && made_in(work, "twin", old, old) == 0, "the file to move could not be made");
+        let tail = listed(heap, "\n", new, "");
+        borrow tail as &n in {
+            let ours = listed(heap, "--\n", old, buffer.bytes(n));
+            let theirs = listed(heap, "mv\n-n\n--\n", old, buffer.bytes(n));
+            borrow ours as &a in {
+                w = moves(heap, exec, clock, work, setup, buffer.bytes(a), 0, "ok\ndata/changed\ndata/kind", "true\ntrue\n\"file\"", w);
+            }
+            borrow theirs as &a in {
+                w = in_twin(heap, exec, clock, work, buffer.bytes(a), w);
+            }
+            buffer.drop(heap, ours);
+            buffer.drop(heap, theirs);
+        }
+        buffer.drop(heap, tail);
+        w = judge.check(heap, w, judge.holds(heap, dir, new, old) && judge.absent(dir, old), "the file is not at its new name alone");
+        w = still(heap, work, "fx/root", false, state(heap, work, "twin", false), w, "the directory is not what mv -n leaves");
+        var bad = false;
+        borrow w as &p in {
+            bad = judge.size_of(p) > 0;
+        }
+        if bad {
+            w = judge.problem(heap, judge.problem(heap, w, "moving: ", old), "to: ", new);
+        }
+    }
+    buffer.drop(heap, name);
+    return w;
+}
+
+// The sidecar `<name>.cancho-lock` must fit the filesystem's 255 bytes (`write` has the limit too): a name of 244 bytes
+// is refused with a rule, in both positions, and nothing moves.
+fn a_name_too_long_to_lock_is_a_refusal[&h, &x, &c, &w, &d, &s](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, work: &w Dir, dir: &d Dir, setup: &s [byte], why: buffer.Buffer) -> [heap, exec(""), clock, poll, dir_read, dir_write, file_read, file_write] buffer.Buffer {
+    var w = why;
+    let long = repeated(heap, buffer.empty(heap, 256), 'y', 250);
+    let new = repeated(heap, buffer.append(heap, buffer.empty(heap, 256), "plain.txt\n"), 'z', 244);
+    borrow long as &l in {
+        w = judge.check(heap, w, judge.make(dir, buffer.bytes(l), "long\n") == 0, "the long name could not be made");
+        borrow new as &n in {
+            w = refuses(heap, exec, clock, work, setup, buffer.bytes(n), 2, "path.bad-name", w);
+        }
+        let args = listed(heap, "", buffer.bytes(l), "\nshort.txt");
+        borrow args as &a in {
+            w = refuses(heap, exec, clock, work, setup, buffer.bytes(a), 2, "path.too-long", w);
+        }
+        buffer.drop(heap, args);
+    }
+    buffer.drop(heap, long);
+    buffer.drop(heap, new);
+    return w;
+}
+
+// The difference that is the point: with the destination taken, `mv` overwrites it.
+fn mv_replaces_and_move_refuses[&h, &x, &c, &w, &d, &s](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, work: &w Dir, dir: &d Dir, setup: &s [byte], why: buffer.Buffer) -> [heap, exec(""), clock, poll, dir_read, dir_write, file_read, file_write] buffer.Buffer {
+    let made = judge.make(dir, "src", "source\n") + judge.make(dir, "dst", "destination\n") + made_in(work, "twin", "src", "source\n") + made_in(work, "twin", "dst", "destination\n");
+    var w = judge.check(heap, why, made == 0, "src and dst could not be made");
+    w = refuses(heap, exec, clock, work, setup, "src\ndst", 5, "conflict.exists", w);
+    w = judge.check(heap, w, judge.holds(heap, dir, "src", "source\n") && judge.holds(heap, dir, "dst", "destination\n"), "move did not leave both files");
+    w = in_twin(heap, exec, clock, work, "mv\n--\nsrc\ndst", w);
+    return judge.check(heap, w, judge.holds(heap, work, "twin/dst", "source\n"), "mv did not replace dst: the contrast is gone");
+}
+
+// ---- M7: a dry run -------------------------------------------------------------
+
+// The system call of a line of `strace -f -o`: what is between the pid and the `(`.
+fn call_of[&l](line: &l [byte]) -> [] &l [byte] {
+    var at = 0;
+    while at < len(line) && (bytes.is_digit(int_of(line[at])) || int_of(line[at]) == ' ') {
+        at = at + 1;
+    }
+    var end = at;
+    while end < len(line) && int_of(line[end]) != '(' {
+        end = end + 1;
+    }
+    if end == len(line) {
+        return "";
+    }
+    return line[at..end];
+}
+
+// Does this line change something, or ask to: a call that does nothing else, or an open for writing.
+fn mutates[&l](line: &l [byte]) -> [] bool {
+    let call = call_of(line);
+    if bytes.starts_with(call, "rename") || bytes.starts_with(call, "unlink") || bytes.starts_with(call, "mkdir") || bytes.starts_with(call, "link") || bytes.starts_with(call, "symlink") {
+        return true;
+    }
+    if bytes.equal(call, "rmdir") || bytes.equal(call, "truncate") || bytes.equal(call, "ftruncate") || bytes.equal(call, "fsync") || bytes.equal(call, "fdatasync") || bytes.equal(call, "flock") {
+        return true;
+    }
+    if bytes.starts_with(call, "open") {
+        return race.holds(line, "O_WRONLY") || race.holds(line, "O_RDWR") || race.holds(line, "O_CREAT") || race.holds(line, "O_TRUNC") || race.holds(line, "O_APPEND");
+    }
+    return false;
+}
+
+// The first line of `log` at or after line `from` that mutates (`call` "") or is a call that starts with `call`, or -1.
+fn line_with[&l, &c](log: &l [byte], from: int, call: &c [byte]) -> [] int {
+    var i = from;
+    while i < devtool.entries(log) {
+        let line = devtool.entry(log, i);
+        if len(call) == 0 && mutates(line) {
+            return i;
+        }
+        if len(call) > 0 && bytes.starts_with(call_of(line), call) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn a_dry_run_makes_no_mutating_call[&h, &x, &c, &w, &d, &s](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, work: &w Dir, dir: &d Dir, setup: &s [byte], why: buffer.Buffer) -> [heap, exec(""), clock, poll, dir_read, file_read] buffer.Buffer {
+    let before = state(heap, work, "fx", true);
+    var w = ended(heap, clock, start(heap, exec, work, setup, "move", "file,desc", "", "--dry-run\nplain.txt\nmoved.txt", ""), 9, "ok\ndata/changed", "true\nfalse", why);
+    w = still(heap, work, "fx", true, before, w, "the tree changed under --dry-run");
+    let (quiet, failed) = devio.read_file(heap, work, "trace");
+    borrow quiet as &q in {
+        let log = buffer.bytes(q);
+        w = judge.check(heap, w, failed == 0 && line_with(log, 0, "execve") >= 0, "strace logged nothing");
+        let at = line_with(log, 0, "");
+        if at >= 0 {
+            w = judge.problem(heap, w, "a dry run made a mutating call: ", devtool.entry(log, at));
+        }
+    }
+    buffer.drop(heap, quiet);
+    // The log can show a rename: the same call without --dry-run makes one, takes its locks before it, and makes it
+    // durable: the directory is synced after it, which nothing but a trace shows.
+    w = ended(heap, clock, start(heap, exec, work, setup, "move", "file,desc", "", "plain.txt\nmoved.txt", ""), 0, "ok\ndata/changed", "true\ntrue", w);
+    let (loud, unread) = devio.read_file(heap, work, "trace");
+    borrow loud as &q in {
+        let log = buffer.bytes(q);
+        let renamed = line_with(log, 0, "renameat");
+        w = judge.check(heap, w, renamed >= 0, "the positive control saw no rename");
+        let locked = line_with(log, 0, "flock");
+        w = judge.check(heap, w, locked >= 0 && locked < renamed && line_with(log, 0, "") >= 0, "the positive control saw no lock before the rename");
+        w = judge.check(heap, w, renamed >= 0 && line_with(log, renamed, "fsync") > renamed, "the rename was not followed by an fsync of the directory");
+    }
+    buffer.drop(heap, loud);
+    return w;
+}
+
+// ---- M7: an apply --------------------------------------------------------------
+
+// Every file, and the link to one, moved to the name of every other.
+fn nothing_is_ever_replaced[&h, &x, &c, &w, &d, &s](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, work: &w Dir, dir: &d Dir, setup: &s [byte], why: buffer.Buffer) -> [heap, exec(""), clock, poll, dir_read, file_read] buffer.Buffer {
+    let names = listed(heap, files(), "\nlink.txt", "");
+    var w = why;
+    borrow names as &n in {
+        let all = buffer.bytes(n);
+        var i = 0;
+        while i < devtool.entries(all) {
+            var j = 0;
+            while j < devtool.entries(all) {
+                if i != j {
+                    let tail = listed(heap, "\n", devtool.entry(all, j), "");
+                    borrow tail as &t in {
+                        let args = listed(heap, "", devtool.entry(all, i), buffer.bytes(t));
+                        borrow args as &a in {
+                            w = refuses(heap, exec, clock, work, setup, buffer.bytes(a), 5, "conflict.exists", w);
+                        }
+                        buffer.drop(heap, args);
+                    }
+                    buffer.drop(heap, tail);
+                }
+                j = j + 1;
+            }
+            i = i + 1;
+        }
+    }
+    buffer.drop(heap, names);
+    return w;
+}
+
+// Without a hash the second is a refusal (the source is gone); the state is the same.
+fn a_second_apply_leaves_the_same_state[&h, &x, &c, &w, &d, &s](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, work: &w Dir, dir: &d Dir, setup: &s [byte], why: buffer.Buffer) -> [heap, exec(""), clock, poll, dir_read, file_read] buffer.Buffer {
+    var w = moves(heap, exec, clock, work, setup, "plain.txt\nmoved.txt", 0, "ok\ndata/changed", "true\ntrue", why);
+    w = judge.check(heap, w, judge.holds(heap, dir, "moved.txt", plain()) && judge.absent(dir, "plain.txt"), "the first did not move the file");
+    let landed = state(heap, work, "fx", true);
+    w = refuses(heap, exec, clock, work, setup, "plain.txt\nmoved.txt", 3, "io.not-found", w);
+    return still(heap, work, "fx", true, landed, w, "the second apply changed something");
+}
+
+fn with_a_hash_a_retry_that_had_landed_is_unchanged[&h, &x, &c, &w, &d, &s](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, work: &w Dir, dir: &d Dir, setup: &s [byte], why: buffer.Buffer) -> [heap, exec(""), clock, poll, dir_read, dir_write, file_read, file_write] buffer.Buffer {
+    let args = listed(heap, "--if-sha256\n", plain_hash(), "\nplain.txt\nmoved.txt");
+    var w = why;
+    borrow args as &a in {
+        w = moves(heap, exec, clock, work, setup, buffer.bytes(a), 0, "ok\ndata/changed", "true\ntrue", w);
+        w = judge.check(heap, w, judge.holds(heap, dir, "moved.txt", plain()), "the first did not move the file");
+        let landed = state(heap, work, "fx", true);
+        let wants = listed(heap, "true\nfalse\n\"", plain_hash(), "\"");
+        borrow wants as &v in {
+            w = moves(heap, exec, clock, work, setup, buffer.bytes(a), 0, "ok\ndata/changed\ndata/sha256", buffer.bytes(v), w);
+        }
+        buffer.drop(heap, wants);
+        w = still(heap, work, "fx", true, landed, w, "the retry changed something");
+    }
+    buffer.drop(heap, args);
+    // But a destination holding other content is not a landed move.
+    w = judge.check(heap, w, judge.make(dir, "other.txt", "not the same\n") == 0, "other.txt could not be made");
+    let other = listed(heap, "--if-sha256\n", plain_hash(), "\ngone.txt\nother.txt");
+    borrow other as &a in {
+        w = refuses(heap, exec, clock, work, setup, buffer.bytes(a), 3, "io.not-found", w);
+    }
+    buffer.drop(heap, other);
+    return w;
+}
+
+fn a_stale_hash_changes_nothing[&h, &x, &c, &w, &d, &s](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, work: &w Dir, dir: &d Dir, setup: &s [byte], why: buffer.Buffer) -> [heap, exec(""), clock, poll, dir_read, file_read] buffer.Buffer {
+    let args = listed(heap, "--if-sha256\n", no_hash(), "\nplain.txt\nmoved.txt");
+    let wants = listed(heap, "\"", plain_hash(), "\"");
+    let before = state(heap, work, "fx", false);
+    var w = why;
+    borrow args as &a in {
+        w = refuses(heap, exec, clock, work, setup, buffer.bytes(a), 5, "precondition.hash-mismatch", w);
+        borrow wants as &v in {
+            w = moves(heap, exec, clock, work, setup, buffer.bytes(a), 5, "error/detail/actual_sha256", buffer.bytes(v), w);
+        }
+    }
+    buffer.drop(heap, args);
+    buffer.drop(heap, wants);
+    return still(heap, work, "fx", false, before, w, "a stale hash changed something");
+}
+
+// `move plain.txt moved.txt` while this program holds the lock of `name`, taken with the language's own `file_lock`.
+fn under_lock[&h, &x, &c, &w, &g, &a](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, work: &w Dir, setup: &g [byte], name: &a [byte], why: buffer.Buffer) -> [heap, exec(""), clock, poll, dir_read, dir_write, file_read, file_write] buffer.Buffer {
+    var w = why;
+    match dirs.enter(work, "fx/root") {
+        DirOpened::Failed(errno) => {
+            return judge.problem(heap, w, "the root cannot be opened", "");
+        }
+        DirOpened::Ok(opened) => {
+            var held = opened;
+            borrow held as &dir in {
+                match dir_open_append(dir, name) {
+                    Opened::Failed(errno) => {
+                        w = judge.problem(heap, w, "the sidecar cannot be opened: ", name);
+                    }
+                    Opened::Ok(sidecar) => {
+                        var file = sidecar;
+                        var errno = 0;
+                        borrow mut file as &!f in {
+                            match file_lock(f) {
+                                Done::Ok(n) => {
+                                }
+                                Done::Failed(reason) => {
+                                    errno = 1;
+                                }
+                            }
+                        }
+                        w = judge.check(heap, w, errno == 0, "the sidecar cannot be locked");
+                        w = refuses(heap, exec, clock, work, setup, "plain.txt\nmoved.txt", 5, "conflict.locked", w);
+                        file_close(file);
+                    }
+                }
+            }
+            dir_close(held);
+        }
+    }
+    return w;
+}
+
+// Deterministic where the races below are not: a window of a few microseconds is too small to see a missing
+// destination lock reliably, but a held lock is seen at once.
+fn a_lock_held_on_either_name_refuses_the_move[&h, &x, &c, &w, &d, &s](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, work: &w Dir, dir: &d Dir, setup: &s [byte], why: buffer.Buffer) -> [heap, exec(""), clock, poll, dir_read, dir_write, file_read, file_write] buffer.Buffer {
+    var w = under_lock(heap, exec, clock, work, setup, "plain.txt.cancho-lock", why);
+    w = under_lock(heap, exec, clock, work, setup, "moved.txt.cancho-lock", w);
+    // And once the locks are let go, the move goes through.
+    w = moves(heap, exec, clock, work, setup, "plain.txt\nmoved.txt", 0, "ok\ndata/changed", "true\ntrue", w);
+    return judge.check(heap, w, judge.holds(heap, dir, "moved.txt", plain()) && judge.absent(dir, "plain.txt"), "the move did not go through once the locks were let go");
+}
+
+// A directory, a link and a FIFO have no content to state; none is opened to find out (a FIFO's `open` would wait for
+// a writer, so a hang here is the failure).
+fn a_hash_is_asked_only_of_a_regular_file[&h, &x, &c, &w, &d, &s](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, work: &w Dir, dir: &d Dir, setup: &s [byte], why: buffer.Buffer) -> [heap, exec(""), clock, poll, dir_read, file_read] buffer.Buffer {
+    var w = system(heap, exec, clock, dir, "mkfifo\npipe", why);
+    w = judge.check(heap, w, judge.kind_at(dir, "pipe") == dirs.kind_other(), "there is no FIFO");
+    let args = listed(heap, "--if-sha256\n", no_hash(), "\n");
+    borrow args as &a in {
+        let sub = listed(heap, buffer.bytes(a), "sub\nmoved", "");
+        let link = listed(heap, buffer.bytes(a), "link.txt\nmoved", "");
+        let pipe = listed(heap, buffer.bytes(a), "pipe\nmoved", "");
+        borrow sub as &s in {
+            w = refuses(heap, exec, clock, work, setup, buffer.bytes(s), 2, "io.is-a-directory", w);
+        }
+        borrow link as &s in {
+            w = refuses(heap, exec, clock, work, setup, buffer.bytes(s), 4, "path.symlink", w);
+        }
+        borrow pipe as &s in {
+            w = refuses(heap, exec, clock, work, setup, buffer.bytes(s), 1, "io.read-failed", w);
+        }
+        buffer.drop(heap, sub);
+        buffer.drop(heap, link);
+        buffer.drop(heap, pipe);
+    }
+    buffer.drop(heap, args);
+    return judge.check(heap, w, judge.absent(dir, "moved"), "something was moved");
+}
+
+fn the_same_name_is_nothing_to_do[&h, &x, &c, &w, &d, &s](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, work: &w Dir, dir: &d Dir, setup: &s [byte], why: buffer.Buffer) -> [heap, exec(""), clock, poll, dir_read, file_read] buffer.Buffer {
+    let before = state(heap, work, "fx", false);
+    var w = moves(heap, exec, clock, work, setup, "plain.txt\nplain.txt", 0, "ok\ndata/changed\ndata/kind", "true\nfalse\n\"file\"", why);
+    w = moves(heap, exec, clock, work, setup, "--dry-run\nplain.txt\nplain.txt", 9, "ok\nplanned_actions", "true\n[]", w);
+    w = still(heap, work, "fx", false, before, w, "moving a name to itself changed something");
+    return refuses(heap, exec, clock, work, setup, "missing.txt\nmissing.txt", 3, "io.not-found", w);
+}
+
+fn a_directory_is_renamed_whole[&h, &x, &c, &w, &d, &s](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, work: &w Dir, dir: &d Dir, setup: &s [byte], why: buffer.Buffer) -> [heap, exec(""), clock, poll, dir_read, file_read] buffer.Buffer {
+    var w = moves(heap, exec, clock, work, setup, "sub\ntree", 0, "ok\ndata/changed\ndata/kind", "true\ntrue\n\"directory\"", why);
+    w = judge.check(heap, w, judge.holds(heap, dir, "tree/inner.txt", "inner gamma\n"), "the directory's file did not come with it");
+    return judge.check(heap, w, judge.absent(dir, "sub"), "the old directory is still there");
+}
+
+// ---- races ---------------------------------------------------------------------
+
+// Has the mover been told that `dest` is not there? Its look is one whole line of the log, written once it is answered.
+fn looked[&h, &w](heap: &!h Heap, work: &w Dir) -> [heap, dir_read, file_read] bool {
+    let (log, errno) = devio.read_file(heap, work, "trace");
+    var seen = false;
+    borrow log as &l in {
+        let text = buffer.bytes(l);
+        var i = 0;
+        while errno == 0 && seen == false && i + 1 < devtool.entries(text) {
+            let line = devtool.entry(text, i);
+            let call = call_of(line);
+            seen = (bytes.equal(call, "newfstatat") || bytes.equal(call, "statx")) && race.holds(line, ", \"dest\", ") && race.holds(line, " = -1 ENOENT");
+            i = i + 1;
+        }
+    }
+    buffer.drop(heap, log);
+    return seen;
+}
+
+// Wait for that, at most `patience()`.
+fn looks[&h, &c, &w](heap: &!h Heap, clock: &c Clock, work: &w Dir) -> [heap, clock, poll, dir_read, file_read] bool {
+    let deadline = clock_ms(clock) + judge.patience();
+    var ready = looked(heap, work);
+    while ready == false && clock_ms(clock) < deadline {
+        judge.nap(1);
+        ready = looked(heap, work);
+    }
+    return ready;
+}
+
+// Start `move` with `args`, held at the entry of its rename for a second.
+fn start_held[&h, &x, &w, &s, &a](heap: &!h Heap, exec: &x Exec(""), work: &w Dir, setup: &s [byte], args: &a [byte]) -> [heap, exec(""), dir_read] judge.Started {
+    return start(heap, exec, work, setup, "move", looks_and_renames(), "renameat,renameat2:delay_enter=1000ms", args, "");
+}
+
+// Two tools were started for `dest`: exactly one may win (0) and the other is refused (5), whatever the order, and
+// nothing is lost: `dest` holds the winner's bytes, the winner's source is gone, and the loser's is as it was. A
+// `second` of "" is a tool that has no source (`write`). Answers 1 when the loser met the other's lock, 0 when it came
+// after it.
+fn one_wins[&h, &c, &d, &a, &b, &x, &y](heap: &!h Heap, clock: &c Clock, dir: &d Dir, one: judge.Started, two: judge.Started, first: &a [byte], firsts: &x [byte], second: &b [byte], seconds: &y [byte], why: buffer.Buffer) -> [heap, clock, poll, dir_read, file_read] (buffer.Buffer, int) {
+    let (out1, code1) = judge.finish(heap, clock, one);
+    let (out2, code2) = judge.finish(heap, clock, two);
+    var w = why;
+    var met = 0;
+    borrow out1 as &o1 in {
+        borrow out2 as &o2 in {
+            var lost = buffer.bytes(o2);
+            if code1 == 0 && code2 == 5 {
+                w = judge.check(heap, w, judge.holds(heap, dir, "dest", firsts), "dest does not hold the first one's content, and it won");
+                w = judge.check(heap, w, judge.absent(dir, first), "the first one won, and its source is still there");
+                w = judge.check(heap, w, len(second) == 0 || judge.holds(heap, dir, second, seconds), "the second one lost, and its source did not stay");
+            } else if code1 == 5 && code2 == 0 {
+                lost = buffer.bytes(o1);
+                w = judge.check(heap, w, judge.holds(heap, dir, "dest", seconds), "dest does not hold the second one's content, and it won");
+                w = judge.check(heap, w, len(second) == 0 || judge.absent(dir, second), "the second one won, and its source is still there");
+                w = judge.check(heap, w, judge.holds(heap, dir, first, firsts), "the first one lost, and its source did not stay");
+            } else {
+                w = judge.problem(heap, w, "there was not exactly one winner", "");
+            }
+            if race.holds(lost, "\"conflict.locked\"") {
+                met = 1;
+            }
+            w = judge.check(heap, w, met == 1 || race.holds(lost, "\"conflict.exists\""), "the loser's refusal is neither conflict.locked nor conflict.exists");
+            var bad = false;
+            borrow w as &p in {
+                bad = judge.size_of(p) > 0;
+            }
+            if bad {
+                w = judge.problem(heap, w, "the first printed: ", buffer.bytes(o1));
+                w = judge.problem(heap, w, "the second printed: ", buffer.bytes(o2));
+            }
+        }
+    }
+    buffer.drop(heap, out1);
+    buffer.drop(heap, out2);
+    return (w, met);
+}
+
+// Of a race whose mover was held with the locks: the other tool must have met them.
+fn kept_out[&h](heap: &!h Heap, raced: (buffer.Buffer, int)) -> [heap] (buffer.Buffer, int) {
+    let (w, met) = raced;
+    return (judge.check(heap, w, met == 1, "the tool that came while the mover was held was not refused by its lock"), met);
+}
+
+// Each race starts with no lock sidecar, so the two tools also race to make the one of `dest`. Not without `--strace`
+// (a Mac): macOS answers a false ENOENT to one of two processes that open the same new name with O_CREAT, and the
+// tools say `io.not-found` (exit 3) for it where they should say `conflict.locked`. Nothing is lost, but the refusal is
+// the wrong one; until `atomic.acquire` tries again, the sidecar is there before the race.
+fn sidecars[&d, &s](dir: &d Dir, setup: &s [byte]) -> [dir_write, file_write] int {
+    if len(strace_of(setup)) > 0 {
+        return 0;
+    }
+    return judge.make(dir, "dest.cancho-lock", "");
+}
+
+fn two_movers_racing_for_one_name_never_both_win[&h, &x, &c, &w, &d, &s](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, work: &w Dir, dir: &d Dir, setup: &s [byte], t: int, why: buffer.Buffer) -> [heap, exec(""), clock, poll, dir_read, dir_write, file_read, file_write] (buffer.Buffer, int) {
+    let w = judge.check(heap, why, judge.make(dir, "one", "one\n") + judge.make(dir, "two", "two\n") + sidecars(dir, setup) == 0, "the sources could not be made");
+    if t == 0 && len(strace_of(setup)) > 0 {
+        let held = start_held(heap, exec, work, setup, "one\ndest");
+        let b = judge.check(heap, w, looks(heap, clock, work), "the race was not made: the mover's look at dest never appeared in strace's log");
+        let late = start(heap, exec, work, setup, "move", "", "", "two\ndest", "");
+        return kept_out(heap, one_wins(heap, clock, dir, held, late, "one", "one\n", "two", "two\n", b));
+    }
+    let one = start(heap, exec, work, setup, "move", "", "", "one\ndest", "");
+    let two = start(heap, exec, work, setup, "move", "", "", "two\ndest", "");
+    return one_wins(heap, clock, dir, one, two, "one", "one\n", "two", "two\n", w);
+}
+
+fn a_mover_and_a_writer_racing_for_one_name_never_both_win[&h, &x, &c, &w, &d, &s](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, work: &w Dir, dir: &d Dir, setup: &s [byte], t: int, why: buffer.Buffer) -> [heap, exec(""), clock, poll, dir_read, dir_write, file_read, file_write] (buffer.Buffer, int) {
+    let w = judge.check(heap, why, judge.make(dir, "one", "moved\n") + sidecars(dir, setup) == 0, "the source could not be made");
+    if t == 0 && len(strace_of(setup)) > 0 {
+        let held = start_held(heap, exec, work, setup, "one\ndest");
+        let b = judge.check(heap, w, looks(heap, clock, work), "the race was not made: the mover's look at dest never appeared in strace's log");
+        let late = start(heap, exec, work, setup, "write", "", "", "--create\n--stdin\ndest", "input");
+        return kept_out(heap, one_wins(heap, clock, dir, held, late, "one", "moved\n", "", "written\n", b));
+    }
+    let mover = start(heap, exec, work, setup, "move", "", "", "one\ndest", "");
+    let writer = start(heap, exec, work, setup, "write", "", "", "--create\n--stdin\ndest", "input");
+    return one_wins(heap, clock, dir, mover, writer, "one", "moved\n", "", "written\n", w);
+}
+
+// ---- the kernel closes the race ------------------------------------------------
+
+// The creator: wait until the mover has looked at `dest` and not found it, and make it. O_EXCL says that the rename
+// had not run; that the source is there still, after, says that the mover was held all along.
+fn create[&h, &c, &w, &d](heap: &!h Heap, clock: &c Clock, work: &w Dir, dir: &d Dir, why: buffer.Buffer) -> [heap, clock, poll, dir_read, dir_write, file_read, file_write] buffer.Buffer {
+    if looks(heap, clock, work) == false {
+        return judge.problem(heap, why, "the race was not made: ", "the mover's look at dest never appeared in strace's log");
+    }
+    if judge.make(dir, "dest", "creator\n") != 0 {
+        return judge.problem(heap, why, "the race was not made: ", "the creator could not make dest (the mover was there first, or the disk failed)");
+    }
+    if judge.absent(dir, "src") {
+        return judge.problem(heap, why, "the race was not made: ", "the rename had already run when the creator was done");
+    }
+    return why;
+}
+
+// The old behaviour (a look, then `renameat`, which replaces) lost the creator's file in 100 of 100 trials of exactly
+// this. The mover must be refused, not obeyed. Answers the milliseconds the mover ran on after the creator was done.
+fn a_creator_that_takes_no_lock_loses_nothing_while_the_rename_is_held[&h, &x, &c, &w, &d, &s](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, work: &w Dir, dir: &d Dir, setup: &s [byte], why: buffer.Buffer) -> [heap, exec(""), clock, poll, dir_read, dir_write, file_read, file_write] (buffer.Buffer, int) {
+    var w = judge.check(heap, why, judge.make(dir, "src", "mover\n") == 0, "src could not be made");
+    let mover = start_held(heap, exec, work, setup, "src\ndest");
+    w = create(heap, clock, work, dir, w);
+    let done = clock_ms(clock);
+    var made = false;
+    borrow w as &p in {
+        made = judge.size_of(p) == 0;
+    }
+    if made == false {
+        // A race that was not made says nothing about `move`: that problem is the only one reported.
+        let (out, code) = judge.finish(heap, clock, mover);
+        borrow out as &o in {
+            w = judge.problem(heap, w, "the mover printed: ", buffer.bytes(o));
+        }
+        buffer.drop(heap, out);
+        return (w, 0);
+    }
+    w = ended(heap, clock, mover, 5, "ok\nerror/rule\nerror/code\nerror/detail", "false\n\"conflict.exists\"\n\"CONFLICT\"\n{\"path\":\"src\",\"to\":\"dest\"}", w);
+    let after = clock_ms(clock) - done;
+    w = judge.check(heap, w, judge.holds(heap, dir, "dest", "creator\n"), "the creator's file was replaced");
+    w = judge.check(heap, w, judge.holds(heap, dir, "src", "mover\n"), "the source did not stay");
+    return (w, after);
+}
+
+// `move src dest` with the kernel's answer to the rename replaced by `errno`: the answer, and that nothing moved.
+fn injected[&h, &x, &c, &w, &g, &a, &k, &v](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, work: &w Dir, setup: &g [byte], errno: &a [byte], code: int, keys: &k [byte], wants: &v [byte], why: buffer.Buffer) -> [heap, exec(""), clock, poll, dir_read, dir_write, file_read, file_write] buffer.Buffer {
+    var w = judge.check(heap, why, made_in(work, "fx/root", "src", "mover\n") == 0, "src could not be made");
+    let before = state(heap, work, "fx", false);
+    let inject = listed(heap, "renameat2:error=", errno, "");
+    borrow inject as &i in {
+        w = ended(heap, clock, start(heap, exec, work, setup, "move", looks_and_renames(), buffer.bytes(i), "src\ndest", ""), code, keys, wants, w);
+    }
+    buffer.drop(heap, inject);
+    return still(heap, work, "fx", false, before, w, "a move the kernel refused changed something");
+}
+
+// EEXIST for a destination that the look saw free: what a creator that got there between the two would cause. The same
+// rule, exit and detail as the look's own refusal.
+fn the_kernels_refusal_after_a_free_look_is_the_same_refusal[&h, &x, &c, &w, &d, &s](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, work: &w Dir, dir: &d Dir, setup: &s [byte], why: buffer.Buffer) -> [heap, exec(""), clock, poll, dir_read, dir_write, file_read, file_write] buffer.Buffer {
+    let keys: &static [byte] = "ok\nerror/rule\nerror/code\nerror/detail";
+    let wants: &static [byte] = "false\n\"conflict.exists\"\n\"CONFLICT\"\n{\"path\":\"src\",\"to\":\"dest\"}";
+    var w = injected(heap, exec, clock, work, setup, "EEXIST", 5, keys, wants, why);
+    w = judge.check(heap, w, judge.make(dir, "dest", "taken\n") == 0, "dest could not be made");
+    w = moves(heap, exec, clock, work, setup, "src\ndest", 5, keys, wants, w);
+    return judge.check(heap, w, judge.holds(heap, dir, "dest", "taken\n") && judge.holds(heap, dir, "src", "mover\n"), "the look's refusal changed something");
+}
+
+// Linux answers EINVAL for a rename flag the filesystem does not implement (NFS, ntfs-3g), and the compiler's builtin
+// turns that into EOPNOTSUPP (95); macOS answers ENOTSUP (45) itself. 45 is EL2NSYNC on Linux, which no rename answers,
+// so injecting it stands in for the macOS answer; the real one is the last case, on ExFAT.
+fn without_the_flag[&h, &x, &c, &w, &g, &a, &k](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, work: &w Dir, setup: &g [byte], errno: &a [byte], detail: &k [byte], why: buffer.Buffer) -> [heap, exec(""), clock, poll, dir_read, dir_write, file_read, file_write] buffer.Buffer {
+    let wants = listed(heap, "false\n\"io.rename-unsupported\"\n\"PRECONDITION_FAILED\"\nnull\n{\"path\":\"src\",\"to\":\"dest\",\"errno\":", detail, "}");
+    var w = why;
+    borrow wants as &v in {
+        w = injected(heap, exec, clock, work, setup, errno, 8, "ok\nerror/rule\nerror/code\nerror/repair\nerror/detail", buffer.bytes(v), w);
+    }
+    buffer.drop(heap, wants);
+    return w;
+}
+
+// The same refusal on a real filesystem that cannot rename without replacing, and a taken name there is the same
+// conflict.
+fn a_real_filesystem_without_the_flag[&h, &x, &c, &w, &d, &s](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, work: &w Dir, dir: &d Dir, setup: &s [byte], why: buffer.Buffer) -> [heap, exec(""), clock, poll, dir_read, dir_write, file_read, file_write] buffer.Buffer {
+    var w = judge.check(heap, why, judge.make(dir, "src", "mover\n") == 0, "src could not be made");
+    let (out, code) = judge.finish(heap, clock, start(heap, exec, work, setup, "move", "", "", "src\ndest", ""));
+    borrow out as &o in {
+        let text = buffer.bytes(o);
+        w = judge.answered(heap, w, code, text, 8, "ok\nerror/rule", "false\n\"io.rename-unsupported\"");
+        w = judge.check(heap, w, race.holds(text, "\"errno\":95}") || race.holds(text, "\"errno\":45}"), "the errno is neither 95 nor 45");
+    }
+    buffer.drop(heap, out);
+    w = judge.check(heap, w, judge.holds(heap, dir, "src", "mover\n") && judge.absent(dir, "dest"), "something was moved");
+    w = judge.check(heap, w, judge.make(dir, "dest", "taken\n") == 0, "dest could not be made");
+    w = refuses(heap, exec, clock, work, setup, "src\ndest", 5, "conflict.exists", w);
+    return judge.check(heap, w, judge.holds(heap, dir, "dest", "taken\n"), "the taken file was changed");
+}
+
+// ---- --remove ------------------------------------------------------------------
+
+// `--remove` deletes nothing: the file is renamed to `.NAME.removed-HASH8`, only as the caller read it.
+fn remove_args[&h, &a, &s, &n](heap: &!h Heap, flags: &a [byte], hash: &s [byte], names: &n [byte]) -> [heap] buffer.Buffer {
+    let b = listed(heap, flags, "--remove\n--if-sha256\n", hash);
+    return buffer.append(heap, buffer.append(heap, b, "\n"), names);
+}
+
+// `move --remove` of `names` with `hash`, refused.
+fn remove_refuses[&h, &x, &c, &w, &g, &f, &s, &n, &k](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, work: &w Dir, setup: &g [byte], flags: &f [byte], hash: &s [byte], names: &n [byte], code: int, rule: &k [byte], why: buffer.Buffer) -> [heap, exec(""), clock, poll, dir_read, file_read] buffer.Buffer {
+    let args = remove_args(heap, flags, hash, names);
+    var w = why;
+    borrow args as &a in {
+        w = refuses(heap, exec, clock, work, setup, buffer.bytes(a), code, rule, w);
+    }
+    buffer.drop(heap, args);
+    return w;
+}
+
+// `move --remove` of plain.txt as it is: `changed` as given, and the tombstone and the hash in the answer.
+fn removes[&h, &x, &c, &w, &g, &a](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, work: &w Dir, setup: &g [byte], changed: &a [byte], why: buffer.Buffer) -> [heap, exec(""), clock, poll, dir_read] buffer.Buffer {
+    let args = remove_args(heap, "", plain_hash(), "plain.txt");
+    let named = listed(heap, "\n\"", plain_tomb(), "\"\n\"");
+    var w = why;
+    borrow named as &n in {
+        let start = listed(heap, "true\n", changed, buffer.bytes(n));
+        borrow start as &s in {
+            let wants = listed(heap, buffer.bytes(s), plain_hash(), "\"");
+            borrow args as &a in {
+                borrow wants as &v in {
+                    w = moves(heap, exec, clock, work, setup, buffer.bytes(a), 0, "ok\ndata/changed\ndata/to\ndata/sha256", buffer.bytes(v), w);
+                }
+            }
+            buffer.drop(heap, wants);
+        }
+        buffer.drop(heap, start);
+    }
+    buffer.drop(heap, named);
+    buffer.drop(heap, args);
+    return w;
+}
+
+fn the_file_is_renamed_to_its_tombstone_and_its_bytes_survive[&h, &x, &c, &w, &d, &s](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, work: &w Dir, dir: &d Dir, setup: &s [byte], why: buffer.Buffer) -> [heap, exec(""), clock, poll, dir_read, file_read] buffer.Buffer {
+    var w = removes(heap, exec, clock, work, setup, "true", why);
+    w = judge.check(heap, w, judge.absent(dir, "plain.txt"), "the file is still at its name");
+    return judge.check(heap, w, judge.holds(heap, dir, plain_tomb(), plain()), "the tombstone does not hold the file's bytes");
+}
+
+fn undoing_a_remove_is_a_move_back[&h, &x, &c, &w, &d, &s](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, work: &w Dir, dir: &d Dir, setup: &s [byte], why: buffer.Buffer) -> [heap, exec(""), clock, poll, dir_read, file_read] buffer.Buffer {
+    let before = state(heap, work, "fx", false);
+    var w = removes(heap, exec, clock, work, setup, "true", why);
+    let hashed = listed(heap, "--if-sha256\n", plain_hash(), "\n");
+    borrow hashed as &s in {
+        let args = listed(heap, buffer.bytes(s), plain_tomb(), "\nplain.txt");
+        borrow args as &a in {
+            w = moves(heap, exec, clock, work, setup, buffer.bytes(a), 0, "ok\ndata/changed", "true\ntrue", w);
+        }
+        buffer.drop(heap, args);
+    }
+    buffer.drop(heap, hashed);
+    return still(heap, work, "fx", false, before, w, "moving the tombstone back did not undo the remove");
+}
+
+fn a_retry_of_a_remove_that_had_landed_is_unchanged[&h, &x, &c, &w, &d, &s](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, work: &w Dir, dir: &d Dir, setup: &s [byte], why: buffer.Buffer) -> [heap, exec(""), clock, poll, dir_read, file_read] buffer.Buffer {
+    var w = removes(heap, exec, clock, work, setup, "true", why);
+    let landed = state(heap, work, "fx", true);
+    w = removes(heap, exec, clock, work, setup, "false", w);
+    return still(heap, work, "fx", true, landed, w, "the retry changed something");
+}
+
+fn a_taken_tombstone_is_a_conflict[&h, &x, &c, &w, &d, &s](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, work: &w Dir, dir: &d Dir, setup: &s [byte], why: buffer.Buffer) -> [heap, exec(""), clock, poll, dir_read, dir_write, file_read, file_write] buffer.Buffer {
+    var w = judge.check(heap, why, judge.make(dir, plain_tomb(), "something else\n") == 0, "the tombstone's name could not be taken");
+    w = remove_refuses(heap, exec, clock, work, setup, "", plain_hash(), "plain.txt", 5, "conflict.exists", w);
+    return judge.check(heap, w, judge.holds(heap, dir, plain_tomb(), "something else\n") && judge.holds(heap, dir, "plain.txt", plain()), "one of the two files was changed");
+}
+
+fn a_dry_run_plans_a_remove_and_changes_nothing[&h, &x, &c, &w, &d, &s](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, work: &w Dir, dir: &d Dir, setup: &s [byte], why: buffer.Buffer) -> [heap, exec(""), clock, poll, dir_read, file_read] buffer.Buffer {
+    let before = state(heap, work, "fx", true);
+    let args = remove_args(heap, "--dry-run\n", plain_hash(), "plain.txt");
+    let named = listed(heap, "true\n[{\"op\":\"remove\",\"path\":\"plain.txt\",\"to\":\"", plain_tomb(), "\",\"kind\":\"file\",\"sha256\":\"");
+    var w = why;
+    borrow named as &n in {
+        let wants = listed(heap, buffer.bytes(n), plain_hash(), "\"}]");
+        borrow args as &a in {
+            borrow wants as &v in {
+                w = moves(heap, exec, clock, work, setup, buffer.bytes(a), 9, "ok\nplanned_actions", buffer.bytes(v), w);
+            }
+        }
+        buffer.drop(heap, wants);
+    }
+    buffer.drop(heap, named);
+    buffer.drop(heap, args);
+    return still(heap, work, "fx", true, before, w, "a dry run of a remove changed something");
+}
+
+fn only_a_regular_file_is_removed[&h, &x, &c, &w, &d, &s](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, work: &w Dir, dir: &d Dir, setup: &s [byte], why: buffer.Buffer) -> [heap, exec(""), clock, poll, dir_read, file_read] buffer.Buffer {
+    let w = remove_refuses(heap, exec, clock, work, setup, "", plain_hash(), "sub", 2, "io.is-a-directory", why);
+    return remove_refuses(heap, exec, clock, work, setup, "", plain_hash(), "link.txt", 4, "path.symlink", w);
+}
+
+fn a_name_too_long_for_its_tombstone_is_a_refusal[&h, &x, &c, &w, &d, &s](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, work: &w Dir, dir: &d Dir, setup: &s [byte], why: buffer.Buffer) -> [heap, exec(""), clock, poll, dir_read, dir_write, file_read, file_write] buffer.Buffer {
+    let name = repeated(heap, buffer.empty(heap, 256), 'n', 240);
+    var w = why;
+    borrow name as &n in {
+        w = judge.check(heap, w, judge.make(dir, buffer.bytes(n), "x") == 0, "the long name could not be made");
+        w = remove_refuses(heap, exec, clock, work, setup, "", x_hash(), buffer.bytes(n), 2, "path.too-long", w);
+        // A dry run takes no lock, so the name check alone must refuse what could not be done.
+        w = remove_refuses(heap, exec, clock, work, setup, "--dry-run\n", x_hash(), buffer.bytes(n), 2, "path.too-long", w);
+    }
+    buffer.drop(heap, name);
+    return w;
+}
+
+// ---- M8: confinement -----------------------------------------------------------
+
+fn a_link_is_renamed_as_itself_and_its_target_is_untouched[&h, &x, &c, &w, &d, &s](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, work: &w Dir, dir: &d Dir, setup: &s [byte], why: buffer.Buffer) -> [heap, exec(""), clock, poll, dir_read, file_read] buffer.Buffer {
+    let outside = state(heap, work, "fx/outside", true);
+    let target = with_target(heap, dir, "link.txt", buffer.empty(heap, 256));
+    var w = moves(heap, exec, clock, work, setup, "link.txt\nlink2.txt", 0, "ok\ndata/changed\ndata/kind", "true\ntrue\n\"link\"", why);
+    w = judge.check(heap, w, judge.kind_at(dir, "link2.txt") == dirs.kind_link(), "link2.txt is not a link");
+    w = judge.check(heap, w, judge.absent(dir, "link.txt"), "link.txt is still there");
+    let moved = with_target(heap, dir, "link2.txt", buffer.empty(heap, 256));
+    borrow target as &t in {
+        borrow moved as &m in {
+            w = judge.check(heap, w, bytes.equal(buffer.bytes(t), buffer.bytes(m)) && race.holds(buffer.bytes(m), "/fx/outside/secret.txt"), "the link does not point where it did");
+        }
+    }
+    buffer.drop(heap, target);
+    buffer.drop(heap, moved);
+    return still(heap, work, "fx/outside", true, outside, w, "what is outside the root was changed");
+}
+
+fn a_link_in_a_directory_of_the_path_is_refused[&h, &x, &c, &w, &d, &s](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, work: &w Dir, dir: &d Dir, setup: &s [byte], why: buffer.Buffer) -> [heap, exec(""), clock, poll, dir_read, file_read] buffer.Buffer {
+    let outside = state(heap, work, "fx/outside", true);
+    var w = refuses(heap, exec, clock, work, setup, "dirlink/secret.txt\nmoved.txt", 4, "path.symlink", why);
+    w = refuses(heap, exec, clock, work, setup, "dirlink/x\nmoved.txt", 4, "path.symlink", w);
+    return still(heap, work, "fx/outside", true, outside, w, "something was made outside the root");
+}
+
+fn a_name_that_leaves_the_directory_is_refused[&h, &x, &c, &w, &d, &s](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, work: &w Dir, dir: &d Dir, setup: &s [byte], why: buffer.Buffer) -> [heap, exec(""), clock, poll, dir_read, file_read] buffer.Buffer {
+    // The empty name is one of them: the sixth.
+    let bad: &static [byte] = "../x\na/b\n/abs\n..\n.\n\nx.cancho-lock";
+    var w = why;
+    var i = 0;
+    while i < devtool.entries(bad) {
+        let args = listed(heap, "plain.txt\n", devtool.entry(bad, i), "");
+        borrow args as &a in {
+            w = refuses(heap, exec, clock, work, setup, buffer.bytes(a), 2, "path.bad-name", w);
+        }
+        buffer.drop(heap, args);
+        i = i + 1;
+    }
+    return w;
+}
+
+fn a_path_outside_the_root_or_up_a_level_is_refused[&h, &x, &c, &w, &d, &s](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, work: &w Dir, dir: &d Dir, setup: &s [byte], why: buffer.Buffer) -> [heap, exec(""), clock, poll, dir_read, file_read] buffer.Buffer {
+    var w = refuses(heap, exec, clock, work, setup, "../outside/secret.txt\nmoved.txt", 2, "path.dotdot", why);
+    let args = listed(heap, "", base_of(setup), "/fx/outside/secret.txt\nmoved.txt");
+    borrow args as &a in {
+        w = refuses(heap, exec, clock, work, setup, buffer.bytes(a), 4, "path.outside-root", w);
+    }
+    buffer.drop(heap, args);
+    return w;
+}
+
+// ---- the cases -----------------------------------------------------------------
+
+fn names() -> [] &static [byte] {
+    return "the_directory_is_what_mv_leaves\na_name_too_long_to_lock_is_a_refusal_not_a_failure\nmv_replaces_and_move_refuses\na_dry_run_makes_no_mutating_call\nnothing_is_ever_replaced\na_second_apply_leaves_the_same_state\nwith_a_hash_a_retry_that_had_landed_is_unchanged\na_stale_hash_changes_nothing\na_lock_held_on_either_name_refuses_the_move\na_hash_is_asked_only_of_a_regular_file\nthe_same_name_is_nothing_to_do\na_directory_is_renamed_whole\ntwo_movers_racing_for_one_name_never_both_win\na_mover_and_a_writer_racing_for_one_name_never_both_win\na_creator_that_takes_no_lock_loses_nothing_while_the_rename_is_held\nthe_kernels_refusal_after_a_free_look_is_the_same_refusal\na_filesystem_without_the_flag_is_io_rename_unsupported_einval\na_filesystem_without_the_flag_is_io_rename_unsupported_eopnotsupp\na_filesystem_without_the_flag_is_io_rename_unsupported_errno_45\nany_other_kernel_answer_is_a_failed_write_not_a_success\na_dry_run_of_a_taken_name_is_still_the_looks_refusal\nremove_renames_the_file_to_its_tombstone_and_its_bytes_survive\nundoing_a_remove_is_a_move_back\nwithout_a_hash_nothing_is_removed\na_new_name_is_refused_beside_remove\na_stale_hash_removes_nothing\na_retry_of_a_remove_that_had_landed_is_unchanged\na_taken_tombstone_is_a_conflict_and_nothing_is_replaced\na_dry_run_plans_a_remove_and_changes_nothing\nonly_a_regular_file_is_removed\na_name_too_long_for_its_tombstone_is_a_refusal\na_link_is_renamed_as_itself_and_its_target_is_untouched\na_link_in_a_directory_of_the_path_is_refused\na_name_that_leaves_the_directory_is_refused\na_path_outside_the_root_or_up_a_level_is_refused\na_real_filesystem_without_the_flag_refuses_a_free_name_and_a_taken_one_is_the_conflict";
+}
+
+// The one case of a real filesystem without the flag: the last.
+fn real_one() -> [] int {
+    return devtool.entries(names()) - 1;
+}
+
+// Does case `k` need `strace`?
+fn needs_strace(k: int) -> [] bool {
+    return k == 3 || k >= 14 && k <= 19;
+}
+
+// How many times case `k` is run, each in a new scratch directory.
+fn times_of(k: int) -> [] int {
+    if k == 0 {
+        return pairs();
+    }
+    if k == 12 || k == 13 {
+        return tool_races();
+    }
+    if k == 14 {
+        return creator_races();
+    }
+    return 1;
+}
+
+// Case `k`, the `t`th time: `why` with its problems, and for a race a figure of it (the case's own words say which).
+fn once[&h, &x, &c, &w, &d, &s](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, work: &w Dir, dir: &d Dir, setup: &s [byte], k: int, t: int, why: buffer.Buffer) -> [heap, exec(""), clock, poll, dir_read, dir_write, file_read, file_write] (buffer.Buffer, int) {
+    if k == 0 {
+        return (the_directory_is_what_mv_leaves(heap, exec, clock, work, dir, setup, t, why), 0);
+    }
+    if k == 1 {
+        return (a_name_too_long_to_lock_is_a_refusal(heap, exec, clock, work, dir, setup, why), 0);
+    }
+    if k == 2 {
+        return (mv_replaces_and_move_refuses(heap, exec, clock, work, dir, setup, why), 0);
+    }
+    if k == 3 {
+        return (a_dry_run_makes_no_mutating_call(heap, exec, clock, work, dir, setup, why), 0);
+    }
+    if k == 4 {
+        return (nothing_is_ever_replaced(heap, exec, clock, work, dir, setup, why), 0);
+    }
+    if k == 5 {
+        return (a_second_apply_leaves_the_same_state(heap, exec, clock, work, dir, setup, why), 0);
+    }
+    if k == 6 {
+        return (with_a_hash_a_retry_that_had_landed_is_unchanged(heap, exec, clock, work, dir, setup, why), 0);
+    }
+    if k == 7 {
+        return (a_stale_hash_changes_nothing(heap, exec, clock, work, dir, setup, why), 0);
+    }
+    if k == 8 {
+        return (a_lock_held_on_either_name_refuses_the_move(heap, exec, clock, work, dir, setup, why), 0);
+    }
+    if k == 9 {
+        return (a_hash_is_asked_only_of_a_regular_file(heap, exec, clock, work, dir, setup, why), 0);
+    }
+    if k == 10 {
+        return (the_same_name_is_nothing_to_do(heap, exec, clock, work, dir, setup, why), 0);
+    }
+    if k == 11 {
+        return (a_directory_is_renamed_whole(heap, exec, clock, work, dir, setup, why), 0);
+    }
+    if k == 12 {
+        return two_movers_racing_for_one_name_never_both_win(heap, exec, clock, work, dir, setup, t, why);
+    }
+    if k == 13 {
+        return a_mover_and_a_writer_racing_for_one_name_never_both_win(heap, exec, clock, work, dir, setup, t, why);
+    }
+    if k == 14 {
+        return a_creator_that_takes_no_lock_loses_nothing_while_the_rename_is_held(heap, exec, clock, work, dir, setup, why);
+    }
+    if k == 15 {
+        return (the_kernels_refusal_after_a_free_look_is_the_same_refusal(heap, exec, clock, work, dir, setup, why), 0);
+    }
+    if k == 16 {
+        return (without_the_flag(heap, exec, clock, work, setup, "EINVAL", "95", why), 0);
+    }
+    if k == 17 {
+        return (without_the_flag(heap, exec, clock, work, setup, "EOPNOTSUPP", "95", why), 0);
+    }
+    if k == 18 {
+        return (without_the_flag(heap, exec, clock, work, setup, "EL2NSYNC", "45", why), 0);
+    }
+    if k == 19 {
+        return (injected(heap, exec, clock, work, setup, "EIO", 1, "ok\nerror/rule\nerror/detail/errno", "false\n\"io.write-failed\"\n5", why), 0);
+    }
+    if k == 20 {
+        return (refuses(heap, exec, clock, work, setup, "--dry-run\nplain.txt\ncrlf.txt", 5, "conflict.exists", why), 0);
+    }
+    if k == 21 {
+        return (the_file_is_renamed_to_its_tombstone_and_its_bytes_survive(heap, exec, clock, work, dir, setup, why), 0);
+    }
+    if k == 22 {
+        return (undoing_a_remove_is_a_move_back(heap, exec, clock, work, dir, setup, why), 0);
+    }
+    if k == 23 {
+        return (refuses(heap, exec, clock, work, setup, "--remove\nplain.txt", 2, "args.required-flag", why), 0);
+    }
+    if k == 24 {
+        return (remove_refuses(heap, exec, clock, work, setup, "", plain_hash(), "plain.txt\nother.txt", 2, "args.too-many-operands", why), 0);
+    }
+    if k == 25 {
+        return (remove_refuses(heap, exec, clock, work, setup, "", no_hash(), "plain.txt", 5, "precondition.hash-mismatch", why), 0);
+    }
+    if k == 26 {
+        return (a_retry_of_a_remove_that_had_landed_is_unchanged(heap, exec, clock, work, dir, setup, why), 0);
+    }
+    if k == 27 {
+        return (a_taken_tombstone_is_a_conflict(heap, exec, clock, work, dir, setup, why), 0);
+    }
+    if k == 28 {
+        return (a_dry_run_plans_a_remove_and_changes_nothing(heap, exec, clock, work, dir, setup, why), 0);
+    }
+    if k == 29 {
+        return (only_a_regular_file_is_removed(heap, exec, clock, work, dir, setup, why), 0);
+    }
+    if k == 30 {
+        return (a_name_too_long_for_its_tombstone_is_a_refusal(heap, exec, clock, work, dir, setup, why), 0);
+    }
+    if k == 31 {
+        return (a_link_is_renamed_as_itself_and_its_target_is_untouched(heap, exec, clock, work, dir, setup, why), 0);
+    }
+    if k == 32 {
+        return (a_link_in_a_directory_of_the_path_is_refused(heap, exec, clock, work, dir, setup, why), 0);
+    }
+    if k == 33 {
+        return (a_name_that_leaves_the_directory_is_refused(heap, exec, clock, work, dir, setup, why), 0);
+    }
+    if k == 34 {
+        return (a_path_outside_the_root_or_up_a_level_is_refused(heap, exec, clock, work, dir, setup, why), 0);
+    }
+    return (a_real_filesystem_without_the_flag(heap, exec, clock, work, dir, setup, why), 0);
+}
+
+// `once` in a scratch directory made for it beneath `base`.
+fn in_scratch[&h, &x, &c, &b, &s](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, base: &b Dir, setup: &s [byte], k: int, t: int, why: buffer.Buffer) -> [heap, exec(""), clock, poll, dir_read, dir_write, file_read, file_write, dir_symlink] (buffer.Buffer, int) {
+    var w = why;
+    var figure = 0;
+    w = judge.check(heap, w, devio.remove_tree(heap, base, scratch()) == 0, "an old scratch directory could not be removed");
+    match race.made(base, scratch()) {
+        DirOpened::Failed(errno) => {
+            w = judge.problem(heap, w, "the scratch directory could not be made", "");
+        }
+        DirOpened::Ok(opened) => {
+            var held = opened;
+            borrow held as &work in {
+                w = judge.check(heap, w, prepare(heap, work, base_of(setup), k != real_one()) == 0, "the scratch directory could not be filled");
+                match dirs.enter(work, "fx/root") {
+                    DirOpened::Failed(errno) => {
+                        w = judge.problem(heap, w, "the scratch root could not be opened", "");
+                    }
+                    DirOpened::Ok(inner) => {
+                        var root = inner;
+                        borrow root as &dir in {
+                            let (b, n) = once(heap, exec, clock, work, dir, setup, k, t, w);
+                            w = b;
+                            figure = n;
+                        }
+                        dir_close(root);
+                    }
+                }
+            }
+            dir_close(held);
+        }
+    }
+    devio.remove_tree(heap, base, scratch());
+    return (w, figure);
+}
+
+// What a race's figures say, beside its "ok".
+fn say[&h, &i](heap: &!h Heap, io: &!i Io, k: int, times: int, least: int, sum: int) -> [heap, io_write] int {
+    var line = buffer.push_nat(heap, buffer.append(heap, buffer.empty(heap, 64), " (races "), times);
+    if k == 14 {
+        line = buffer.append(heap, line, "; after the creator was done the mover was held for at least ");
+        line = buffer.append(heap, buffer.push_nat(heap, line, least), " ms)");
+    } else {
+        line = buffer.append(heap, line, "; the loser met the winner's lock in ");
+        line = buffer.append(heap, buffer.push_nat(heap, line, sum), ")");
+    }
+    borrow line as &l in {
+        io.write_all(io, buffer.bytes(l));
+    }
+    buffer.drop(heap, line);
+    return 0;
+}
+
+// Case `k`: its line, and its problems beneath it. 1 when it failed.
+fn run_case[&h, &x, &c, &b, &s, &i](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, base: &b Dir, setup: &s [byte], io: &!i Io, k: int) -> [heap, exec(""), clock, poll, dir_read, dir_write, file_read, file_write, dir_symlink, io_write] int {
+    var why = buffer.empty(heap, 256);
+    var least = judge.patience();
+    var sum = 0;
+    var failed = false;
+    var t = 0;
+    while t < times_of(k) && failed == false {
+        let (w, figure) = in_scratch(heap, exec, clock, base, setup, k, t, why);
+        why = w;
+        if figure < least {
+            least = figure;
+        }
+        sum = sum + figure;
+        borrow why as &r in {
+            failed = judge.size_of(r) > 0;
+        }
+        t = t + 1;
+    }
+    if failed {
+        io.write_all(io, "FAILED\n");
+        borrow why as &r in {
+            io.write_all(io, buffer.bytes(r));
+        }
+    } else {
+        io.write_all(io, "ok");
+        if k >= 12 && k <= 14 {
+            say(heap, io, k, t, least, sum);
+        }
+    }
+    io.write_all(io, "\n");
+    buffer.drop(heap, why);
+    if failed {
+        return 1;
+    }
+    return 0;
+}
+
+// Case `k`, its scratch directory beneath `base`: 1 when it failed.
+fn beneath[&h, &f, &x, &c, &b, &g, &s, &i](heap: &!h Heap, fs: &f Fs(""), exec: &x Exec(""), clock: &c Clock, base: &b [byte], build: &g [byte], strace: &s [byte], io: &!i Io, k: int) -> [heap, fs_read(""), exec(""), clock, poll, dir_read, dir_write, file_read, file_write, dir_symlink, io_write, err_write] int {
+    var setup = buffer.append(heap, buffer.append(heap, buffer.empty(heap, 512), build), "\n");
+    setup = buffer.append(heap, buffer.append(heap, setup, strace), "\n");
+    setup = buffer.append(heap, buffer.append(heap, buffer.append(heap, setup, base), "/"), scratch());
+    var failed = 1;
+    match open_dir(fs, base) {
+        DirOpened::Failed(errno) => {
+            devtool.err_line(io, "move", base, " cannot be opened");
+        }
+        DirOpened::Ok(opened) => {
+            var held = opened;
+            borrow held as &d in {
+                borrow setup as &s in {
+                    failed = run_case(heap, exec, clock, d, buffer.bytes(s), io, k);
+                }
+            }
+            dir_close(held);
+        }
+    }
+    buffer.drop(heap, setup);
+    return failed;
+}
+
+// Every case, the last one beneath `--unsupported` and the others beneath `build/`.
+fn all[&h, &f, &x, &c, &g, &s, &u, &i](heap: &!h Heap, fs: &f Fs(""), exec: &x Exec(""), clock: &c Clock, build: &g [byte], strace: &s [byte], unsupported: &u [byte], io: &!i Io) -> [heap, fs_read(""), exec(""), clock, poll, dir_read, dir_write, file_read, file_write, dir_symlink, io_write, err_write] int {
+    var failed = 0;
+    var k = 0;
+    while k < devtool.entries(names()) {
+        io.write_all(io, "test ");
+        io.write_all(io, devtool.entry(names(), k));
+        io.write_all(io, " ... ");
+        if needs_strace(k) && len(strace) == 0 {
+            io.write_all(io, "skipped (no --strace: the log, the held rename and the injected errnos need it)\n");
+        } else if k != real_one() {
+            failed = failed + beneath(heap, fs, exec, clock, build, build, strace, io, k);
+        } else if len(unsupported) == 0 {
+            io.write_all(io, "skipped (no --unsupported: no filesystem without RENAME_NOREPLACE is named)\n");
+        } else {
+            failed = failed + beneath(heap, fs, exec, clock, unsupported, build, strace, io, k);
+        }
+        k = k + 1;
+    }
+    if failed > 0 {
+        io.write_all(io, "move: FAILED\n");
+        return 1;
+    }
+    io.write_all(io, "move: ok\n");
+    return 0;
+}
+
+fn usage[&i](io: &!i Io) -> [err_write] int {
+    io.error_all(io, "usage: move --build /abs/path/to/build [--strace /abs/path/to/strace] [--unsupported /abs/dir]   (run in the repository's root)\n");
+    return 2;
+}
+
+fn body[&h, &g, &f, &x, &c, &i](heap: &!h Heap, args: &g Args, fs: &f Fs(""), exec: &x Exec(""), clock: &c Clock, io: &!i Io) -> [heap, args, fs_read(""), exec(""), clock, poll, dir_read, dir_write, file_read, file_write, dir_symlink, io_write, err_write] int {
+    var build: &g [byte] = "";
+    var strace: &g [byte] = "";
+    var unsupported: &g [byte] = "";
+    var k = 1;
+    while k < arg_count(args) {
+        if k + 1 >= arg_count(args) {
+            return usage(io);
+        }
+        // An option with an empty value (`--strace "$(command -v strace)"` where there is none) is refused, not a skip.
+        let value = arg(args, k + 1);
+        if len(value) == 0 || int_of(value[0]) != '/' || fs_covers(fs, value) == false {
+            return usage(io);
+        }
+        if bytes.equal(arg(args, k), "--build") {
+            build = value;
+        } else if bytes.equal(arg(args, k), "--strace") {
+            strace = value;
+        } else if bytes.equal(arg(args, k), "--unsupported") {
+            unsupported = value;
+        } else {
+            return usage(io);
+        }
+        k = k + 2;
+    }
+    if len(build) == 0 {
+        return usage(io);
+    }
+    return all(heap, fs, exec, clock, build, strace, unsupported, io);
+}
+
+fn main(world: World) -> [] int {
+    let Split { io, ffi, fs, heap, args, out, ports, clock, signals, exec, tty, camera, mic, speaker } = split(world);
+    // No foreign code, no network, no signals, no devices: the scratch directories, the tools, `strace`, `mv` and `mkfifo` as programs,
+    // and a clock for the deadlines.
+    release(ffi);
+    release(out);
+    release(ports);
+    release(signals);
+    release(tty);
+    release(camera);
+    release(mic);
+    release(speaker);
+    var status = 0;
+    borrow mut heap as &!h in {
+        borrow args as &g in {
+            borrow fs as &f in {
+                borrow exec as &x in {
+                    borrow clock as &c in {
+                        borrow mut io as &!i in {
+                            status = body(h, g, f, x, c, i);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    release(heap);
+    release(args);
+    release(fs);
+    release(exec);
+    release(clock);
+    release(io);
+    return status;
+}

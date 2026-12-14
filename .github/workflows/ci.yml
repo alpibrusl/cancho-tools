@@ -73,6 +73,10 @@ jobs:
         working-directory: tools
         run: build/dev/demo_race --build "$PWD/build" --check
 
+      - name: A lock file made by several processes at once (macOS answers ENOENT; strace puts it in)
+        working-directory: tools
+        run: sh tests/lock_enoent.sh build
+
       - name: The published contract package matches contract/ (docs/next-tools.md section 5)
         working-directory: tools
         run: build/dev/package --cancho "$(command -v cancho)" --check

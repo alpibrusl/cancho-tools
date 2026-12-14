@@ -349,9 +349,6 @@ pub fn hash_file[&h](heap: &!h Heap, opened: Opened) -> [heap, file_read] (buffe
     return (hex, errno, size);
 }
 
-// Open `<name>.cancho-lock` beneath `dir` and take its lock. `Opened::Ok` holds the
-// lock until the file is closed; `Opened::Failed` carries the errno of
-// the open or of the lock (`would_block` for another holder).
 // End an `Opened` that is not wanted.
 fn discard(o: Opened) -> [] int {
     match o {
@@ -364,11 +361,32 @@ fn discard(o: Opened) -> [] int {
     return 0;
 }
 
+// Open the lock file, making it if it is not there. When several processes make one name at the same moment, macOS answers
+// `ENOENT` to some of them although the directory is there and the open may create: 14,865 of 60,000 opens by 20 processes at
+// once (2026-12-14, APFS), and none once the file exists. The process that won has made the file, so the open is asked again,
+// `tries` times in all; a directory that is really gone answers `ENOENT` to every one of them, and that is the answer.
+fn open_lock[&f, &l](dir: &f Dir, lock: &l [byte], tries: int) -> [dir_write] Opened {
+    match dir_open_append(dir, lock) {
+        Opened::Ok(file) => {
+            return Opened::Ok(file);
+        }
+        Opened::Failed(reason) => {
+            if reason == 2 && tries > 1 {
+                return open_lock(dir, lock, tries - 1);
+            }
+            return Opened::Failed(reason);
+        }
+    }
+}
+
+// Open `<name>.cancho-lock` beneath `dir` and take its lock. `Opened::Ok` holds the
+// lock until the file is closed; `Opened::Failed` carries the errno of
+// the open or of the lock (`would_block` for another holder).
 pub fn acquire[&h, &f, &p](heap: &!h Heap, dir: &f Dir, name: &p [byte]) -> [heap, dir_write, file_write] Opened {
     let lock = lock_path(heap, name);
     var result = Opened::Failed(5);
     borrow lock as &l in {
-        match dir_open_append(dir, buffer.bytes(l)) {
+        match open_lock(dir, buffer.bytes(l), 5) {
             Opened::Failed(reason) => {
                 discard(result);
                 result = Opened::Failed(reason);

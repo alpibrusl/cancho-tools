@@ -76,6 +76,7 @@
     "default_of",
     "digit_of",
     "distance",
+    "dots_together",
     "emits",
     "emitted",
     "enotdir",
@@ -154,6 +155,7 @@
     "none",
     "nth",
     "ok",
+    "opened",
     "operand_count",
     "operand_index",
     "parse_nat",
@@ -187,5 +189,5 @@
     "width_of",
     "writes"
   ],
-  "functions": 239
+  "functions": 242
 }

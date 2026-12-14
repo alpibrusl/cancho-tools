@@ -83,6 +83,7 @@
     "digit_of",
     "distance",
     "done",
+    "dots_together",
     "emits",
     "enotdir",
     "entries",
@@ -169,6 +170,7 @@
     "none",
     "number",
     "ok",
+    "opened",
     "operand_count",
     "operand_index",
     "parse_nat",
@@ -204,5 +206,5 @@
     "width_of",
     "writes"
   ],
-  "functions": 257
+  "functions": 260
 }

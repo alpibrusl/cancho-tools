@@ -39,6 +39,18 @@ pub fn test_dotdot_is_found_only_as_a_component() -> [] int {
     return 0;
 }
 
+pub fn test_dots_together_are_found_anywhere() -> [] int {
+    test.assert(path.dots_together(".."));
+    test.assert(path.dots_together("a..b"));
+    test.assert(path.dots_together("a/b.."));
+    test.assert(path.dots_together("x/..b/c"));
+    test.assert(!path.dots_together(""));
+    test.assert(!path.dots_together("."));
+    test.assert(!path.dots_together("./.a/.b"));
+    test.assert(!path.dots_together("a.b.c"));
+    return 0;
+}
+
 pub fn test_under_respects_component_boundaries() -> [] int {
     test.assert_eq(path.under("/root", "/root/a"), 6);
     test.assert_eq(path.under("/root", "/root"), 5);

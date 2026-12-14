@@ -32,6 +32,7 @@ MUTANTS = [
     ("atomic", "a failed rename answers success", "    if renamed != 0 {\n        dir_remove(dir, temp);\n        return (renamed, 4);", "    if renamed != 0 {\n        dir_remove(dir, temp);\n        return (0, 0);"),
     ("atomic", "errno 95 is not 'unsupported'", "    return errno == 95 || errno == 45;", "    return errno == 99 || errno == 45;"),
     ("atomic", "errno 45 is not 'unsupported'", "    return errno == 95 || errno == 45;", "    return errno == 95 || errno == 99;"),
+    ("atomic", "a false ENOENT for a new sidecar is not tried again", "        match open_sidecar(dir, buffer.bytes(l), 2) {", "        match open_sidecar(dir, buffer.bytes(l), 0) {"),
     ("write", "--create does not use the no-replace install", "            if creating {\n                let (errno2, step2) = atomic.create(", "            if false && creating {\n                let (errno2, step2) = atomic.create("),
     ("write", "the kernel's EEXIST is not the conflict", "            } else if creating && step == 4 && failed == 17 {", "            } else if creating && step == 4 && failed == 99 {"),
     ("write", "a creator's identical content is not recognised as applied", "                    same = there_errno == 0 && bytes.equal(buffer.bytes(tb), after);", "                    same = false;"),

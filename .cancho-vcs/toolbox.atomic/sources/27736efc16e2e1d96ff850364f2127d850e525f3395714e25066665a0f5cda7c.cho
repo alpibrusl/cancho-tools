@@ -349,9 +349,6 @@ pub fn hash_file[&h](heap: &!h Heap, opened: Opened) -> [heap, file_read] (buffe
     return (hex, errno, size);
 }
 
-// Open `<name>.cancho-lock` beneath `dir` and take its lock. `Opened::Ok` holds the
-// lock until the file is closed; `Opened::Failed` carries the errno of
-// the open or of the lock (`would_block` for another holder).
 // End an `Opened` that is not wanted.
 fn discard(o: Opened) -> [] int {
     match o {
@@ -364,11 +361,32 @@ fn discard(o: Opened) -> [] int {
     return 0;
 }
 
+// Open the sidecar `lock` beneath `dir`, making it when it is not there, and again up to `again` times when the answer
+// is ENOENT. macOS answers that to one of two processes that make the same new name at the same moment, though an open
+// with O_CREAT in a directory that is there has nothing to miss. One more try has always found the name the other made
+// (160,000 opens by 2, 4 and 12 processes at once); a directory that was removed answers ENOENT every time.
+fn open_sidecar[&f, &l](dir: &f Dir, lock: &l [byte], again: int) -> [dir_write] Opened {
+    match dir_open_append(dir, lock) {
+        Opened::Failed(reason) => {
+            if reason == 2 && again > 0 {
+                return open_sidecar(dir, lock, again - 1);
+            }
+            return Opened::Failed(reason);
+        }
+        Opened::Ok(file) => {
+            return Opened::Ok(file);
+        }
+    }
+}
+
+// Open `<name>.cancho-lock` beneath `dir` and take its lock. `Opened::Ok` holds the
+// lock until the file is closed; `Opened::Failed` carries the errno of
+// the open or of the lock (`would_block` for another holder).
 pub fn acquire[&h, &f, &p](heap: &!h Heap, dir: &f Dir, name: &p [byte]) -> [heap, dir_write, file_write] Opened {
     let lock = lock_path(heap, name);
     var result = Opened::Failed(5);
     borrow lock as &l in {
-        match dir_open_append(dir, buffer.bytes(l)) {
+        match open_sidecar(dir, buffer.bytes(l), 2) {
             Opened::Failed(reason) => {
                 discard(result);
                 result = Opened::Failed(reason);

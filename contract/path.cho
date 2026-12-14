@@ -15,6 +15,12 @@ module toolbox.path;
 //   normal form stays inside (the repair is a suggestion the agent can
 //   check, not a normalisation the tool performs: with symlinks, `a/l/../b`
 //   is not `a/b`, which is why the tool refuses rather than resolves);
+// * two dots together inside a name (`v1..v2.diff`) -> `path.dotdot` too, but
+//   only in what is opened by its whole name, because the builtins trap on
+//   any `..` in it: a reader's path without a root (`operand`), a writer's
+//   directory without one (`target`, which opens the file itself by its leaf)
+//   and the root. Beneath `--root` each component is opened by itself, and
+//   such a name is a name;
 // * with `--root`, an absolute path under the root -> `path.absolute`
 //   with the relative spelling as the repair, and one that is not under it
 //   (a sibling that shares the prefix, `/rootevil` for `/root`, is not)
@@ -117,6 +123,19 @@ fn trim_to[&h](heap: &!h Heap, b: buffer.Buffer, n: int) -> [heap] buffer.Buffer
     }
     buffer.drop(heap, b);
     return out;
+}
+
+// Whether two dots are together anywhere in `p`, as a component or inside a
+// name: what `open_read` and `open_dir` trap on.
+pub fn dots_together[&p](p: &p [byte]) -> [] bool {
+    var at = 1;
+    while at < len(p) {
+        if int_of(p[at - 1]) == '.' && int_of(p[at]) == '.' {
+            return true;
+        }
+        at = at + 1;
+    }
+    return false;
 }
 
 // Whether `p` has a `..` component.
@@ -222,6 +241,10 @@ pub fn root[&h, &g](heap: &!h Heap, args: &g Args, given: &static [byte], at: in
         e = path_error(heap, e, args, "path.dotdot", "--root has a `..` component", "name the root without `..`", at, "");
         return (buffer.empty(heap, 1), e);
     }
+    if dots_together(given) {
+        e = path_error(heap, e, args, "path.dotdot", "--root has two dots together in a name, and cannot be opened by it", "run the tool in that directory, without --root", at, "");
+        return (buffer.empty(heap, 1), e);
+    }
     let (norm, flagged) = normalise(heap, given, false);
     var out = norm;
     var count = 0;
@@ -236,8 +259,28 @@ pub fn root[&h, &g](heap: &!h Heap, args: &g Args, given: &static [byte], at: in
 }
 
 // Check operand `at` against `root` (normalised, or empty for none) and
-// answer where to open it.
+// answer where to open it, for a tool that opens it by its whole name.
 pub fn operand[&h, &g, &r](heap: &!h Heap, args: &g Args, root: &r [byte], at: int, errs: fail.Errors) -> [heap, args] (Resolved, fail.Errors) {
+    return checked(heap, args, root, at, true, errs);
+}
+
+// `operand` for a tool that opens the directory holding it and names it there
+// by its leaf (`place.parent`): the leaf may have two dots together.
+pub fn target[&h, &g, &r](heap: &!h Heap, args: &g Args, root: &r [byte], at: int, errs: fail.Errors) -> [heap, args] (Resolved, fail.Errors) {
+    return checked(heap, args, root, at, false, errs);
+}
+
+// What of `p`, a normal form, is opened by name: all of it, or (`whole` false)
+// what is before its last `/`.
+fn opened[&p](p: &p [byte], whole: bool) -> [] &p [byte] {
+    var end = len(p);
+    while !whole && end > 0 && int_of(p[end - 1]) != slash() {
+        end = end - 1;
+    }
+    return p[0..end];
+}
+
+fn checked[&h, &g, &r](heap: &!h Heap, args: &g Args, root: &r [byte], at: int, whole: bool, errs: fail.Errors) -> [heap, args] (Resolved, fail.Errors) {
     var e = errs;
     let given = arg(args, at);
     if len(given) == 0 {
@@ -260,6 +303,9 @@ pub fn operand[&h, &g, &r](heap: &!h Heap, args: &g Args, root: &r [byte], at: i
             if good && len(root) > 0 && absolute {
                 good = false;
             }
+            if good && len(root) == 0 && dots_together(opened(text, whole)) {
+                good = false;
+            }
             if good {
                 suggestion = buffer.append(heap, suggestion, text);
             }
@@ -273,6 +319,15 @@ pub fn operand[&h, &g, &r](heap: &!h Heap, args: &g Args, root: &r [byte], at: i
     }
     let (norm, flagged) = normalise(heap, given, false);
     if len(root) == 0 {
+        var trap = false;
+        borrow norm as &n in {
+            trap = dots_together(opened(buffer.bytes(n), whole));
+        }
+        if trap {
+            buffer.drop(heap, norm);
+            e = path_error(heap, e, args, "path.dotdot", "the path has two dots together in a name, and cannot be opened by its whole name", "give --root DIR and name the file relative to DIR, where DIR has no two dots together (`--root .` for the working directory)", at, "");
+            return (refused(heap), e);
+        }
         var count = 0;
         borrow norm as &n in {
             count = buffer.size(n);

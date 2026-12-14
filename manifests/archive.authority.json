@@ -127,6 +127,7 @@
     "digit_of",
     "distance",
     "done",
+    "dots_together",
     "emits",
     "ends_with",
     "enotdir",
@@ -284,6 +285,7 @@
     "nth",
     "octal",
     "ok",
+    "opened",
     "operand_count",
     "operand_index",
     "order_of",
@@ -394,5 +396,5 @@
     "xround",
     "xxh64"
   ],
-  "functions": 596
+  "functions": 599
 }

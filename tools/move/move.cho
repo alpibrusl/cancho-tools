@@ -531,7 +531,7 @@ fn body[&h, &g, &p, &f, &i](heap: &!h Heap, args: &g Args, parsed: &p cli.Parsed
     }
     if !refused && operands_ok {
         borrow root as &rr in {
-            let (target, checked) = path.operand(heap, args, buffer.bytes(rr), cli.operand_index(parsed, 0), e);
+            let (target, checked) = path.target(heap, args, buffer.bytes(rr), cli.operand_index(parsed, 0), e);
             e = checked;
             borrow target as &tp in {
                 from_copy = buffer.append(heap, from_copy, path.shown(tp));

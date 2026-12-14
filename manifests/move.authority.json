@@ -86,6 +86,7 @@
     "digit_of",
     "discard",
     "distance",
+    "dots_together",
     "emits",
     "enotdir",
     "entries",
@@ -166,6 +167,7 @@
     "nearest",
     "no_outcome",
     "ok",
+    "opened",
     "operand_count",
     "operand_index",
     "parent_of",
@@ -199,5 +201,5 @@
     "would_block",
     "writes"
   ],
-  "functions": 255
+  "functions": 258
 }

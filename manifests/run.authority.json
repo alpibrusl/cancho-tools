@@ -104,6 +104,7 @@
     "default_of",
     "digit_of",
     "distance",
+    "dots_together",
     "emits",
     "entries",
     "entry",
@@ -212,5 +213,5 @@
     "width_of",
     "writes"
   ],
-  "functions": 225
+  "functions": 226
 }

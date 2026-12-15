@@ -99,6 +99,12 @@ jobs:
           cancho build tests/conformance/move.cho dev/lib/*.cho contract/*.cho --std -o build/dev/move
           build/dev/move --build "$PWD/build" --strace "$(command -v strace)"
 
+      - name: token prints no token its own --on refuses (tests/conformance/token_long.cho)
+        working-directory: tools
+        run: |
+          cancho build tests/conformance/token_long.cho dev/lib/*.cho contract/*.cho --std -o build/dev/token_long
+          build/dev/token_long --build "$PWD/build"
+
       - name: M1-M9 and D14 -- the offline gates
         working-directory: tools
         run: python3 -W ignore -m unittest discover -s tests/conformance -v

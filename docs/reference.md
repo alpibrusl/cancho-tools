@@ -603,8 +603,8 @@ manifests/          each tool's authority, as the compiler reports it
 schemas/            one JSON Schema per tool (written by dev/schemas)
 tools.toml          the authority ceiling a person writes and reviews
 tests/*.cho          unit tests of the contract
-tests/conformance/  the conformance gates, run against the built binaries (write_create.cho and
-                    move.cho in cancho, the others in Python)
+tests/conformance/  the conformance gates, run against the built binaries (write_create.cho,
+                    move.cho and token_long.cho in cancho, the others in Python)
 dev/                manifest.cho, package.cho, mcp.cho, schemas.cho, demo_race.cho (the generated
                     files), variant.cho, run_build.cho (a tool with a literal baked in) and
                     site.cho (the Pages site), with dev/lib/: in cancho
@@ -628,6 +628,8 @@ cancho build tests/conformance/write_create.cho dev/lib/*.cho contract/*.cho --s
 build/dev/write_create --build "$PWD/build" --strace "$(command -v strace)"   # write --create never replaces a name
 cancho build tests/conformance/move.cho dev/lib/*.cho contract/*.cho --std -o build/dev/move
 build/dev/move --build "$PWD/build" --strace "$(command -v strace)"           # move: beside mv, its races, its confinement
+cancho build tests/conformance/token_long.cho dev/lib/*.cho contract/*.cho --std -o build/dev/token_long
+build/dev/token_long --build "$PWD/build"    # token prints no token its own --on refuses
 python3 -m unittest discover -s tests/conformance -v   # needs jsonschema, jq, strace, ripgrep, cc
 ```
 

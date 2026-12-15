@@ -307,7 +307,9 @@ fn body[&h, &g, &p, &i](heap: &!h Heap, args: &g Args, parsed: &p cli.Parsed, io
             let pn = token.payload(principal, scope, enc[0..elen], n, expiry[0], expiry[1], pl);
             let made = alloc_slice[r](on_len + pn + 100, byte_of(0));
             let got = token.append(on[0..on_len], pl[0..pn], to, seed, made);
-            if got > 0 {
+            if got > most_token() {
+                e = problem(heap, e, "limit.input-too-large", "the token would be longer than a token token makes (16,384 bytes): it is not printed", "pass a shorter --scope or shorter EFFECT targets: a token over 16,384 bytes cannot be passed back as --on", "limit", "16384");
+            } else if got > 0 {
                 if !answer(heap, io, made[0..got]) {
                     broken = true;
                 }

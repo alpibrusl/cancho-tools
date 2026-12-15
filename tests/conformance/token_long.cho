@@ -1,0 +1,238 @@
+edition 12;
+module tests.token_long;
+
+import std.buffer;
+import std.bytes;
+import std.io;
+import dev.devtool;
+import dev.judge;
+import dev.race;
+
+// `tests/conformance/token_long` -- every token `token` prints is one its own `--on` takes back (issue 130). `--on`
+// refuses more than 16,384 bytes, so `token --op append` refuses to make a token longer than that, as
+// `limit.input-too-large`, exit 8, with no `token` record. The built tool is run as a process and judged from
+// outside: its exit status and the lines it prints.
+//
+//     build/dev/token_long --build "$PWD/build"
+//
+// The seed is 32 bytes of 0x11 and `--to` is its own public key, so a token goes back to the key that can append to
+// it: the key is from Python's `cryptography` (Ed25519, raw), not from the code under test. With this key, `--until
+// none` and the effect `16:WORK/*`, a `--scope` of 16,229 bytes makes a token of exactly 16,384 bytes. Exit: 0 no
+// case failed; 1 one did; 2 bad usage.
+
+fn seed() -> [] &static [byte] {
+    return "1111111111111111111111111111111111111111111111111111111111111111";
+}
+
+fn key() -> [] &static [byte] {
+    return "d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737";
+}
+
+// The `--scope` that makes a token of exactly 16,384 bytes.
+fn at_most() -> [] int {
+    return 16229;
+}
+
+fn names() -> [] &static [byte] {
+    return "a token of exactly 16,384 bytes is printed and taken back as --on\na token one byte longer is refused and not printed\nthe issue's 20,000-byte scope is refused and not printed\nan ordinary token is printed and appended to";
+}
+
+// `token --op append` with `--scope` `scope` letters, or `--on` `on` when it is not "", as `\n`-joined arguments.
+fn append_args[&h, &o](heap: &!h Heap, scope: int, on: &o [byte]) -> [heap] buffer.Buffer {
+    var b = buffer.append(heap, buffer.empty(heap, scope + len(on) + 256), "--op\nappend\n");
+    if len(on) > 0 {
+        b = buffer.append(heap, buffer.append(heap, b, "--on\n"), on);
+        b = buffer.push(heap, b, byte_of('\n'));
+    }
+    b = buffer.append(heap, buffer.append(heap, b, "--to\n"), key());
+    b = buffer.append(heap, b, "\n--until\nnone\n--seed-in\n");
+    if scope > 0 {
+        b = buffer.append(heap, b, "--scope\n");
+        var k = 0;
+        while k < scope {
+            b = buffer.push(heap, b, byte_of('s'));
+            k = k + 1;
+        }
+        b = buffer.push(heap, b, byte_of('\n'));
+    }
+    return buffer.append(heap, b, "16:WORK/*");
+}
+
+// The hex of the `token` record in `out`, or "" when there is none.
+fn token_of[&o](out: &o [byte]) -> [] &o [byte] {
+    let mark = "\"type\":\"token\",\"token\":\"";
+    let at = devtool.find_from(out, mark, 0);
+    if at < 0 {
+        return "";
+    }
+    let from = at + len(mark);
+    let end = devtool.find_from(out, "\"", from);
+    if end < 0 {
+        return "";
+    }
+    return out[from..end];
+}
+
+fn has[&o, &n](out: &o [byte], needle: &n [byte]) -> [] bool {
+    return devtool.find_from(out, needle, 0) >= 0;
+}
+
+// Run `token` with `scope` letters of `--scope`, or on `on`. Its exit status and what it printed.
+fn token[&h, &x, &c, &w, &b, &o](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, work: &w Dir, build: &b [byte], scope: int, on: &o [byte]) -> [heap, exec(""), clock, poll] (int, buffer.Buffer) {
+    let args = append_args(heap, scope, on);
+    var code = 0 - 1;
+    var out = buffer.empty(heap, 1);
+    borrow args as &a in {
+        let (c, o) = race.tool(heap, exec, clock, work, build, "token", buffer.bytes(a), seed());
+        code = c;
+        buffer.drop(heap, out);
+        out = o;
+    }
+    buffer.drop(heap, args);
+    return (code, out);
+}
+
+// A refusal of a token over the bound: exit 8, the rule, and no token printed.
+fn refused[&h, &o](heap: &!h Heap, why: buffer.Buffer, code: int, out: &o [byte]) -> [heap] buffer.Buffer {
+    var b = judge.check(heap, why, code == 8, "the exit status is not 8");
+    b = judge.check(heap, b, has(out, "\"rule\":\"limit.input-too-large\""), "the refusal is not limit.input-too-large");
+    b = judge.check(heap, b, has(out, "token.malformed") == false, "the token is called malformed");
+    return judge.check(heap, b, len(token_of(out)) == 0, "a token was printed");
+}
+
+// Case `k`: its problems, "" when it passed.
+fn run_case[&h, &x, &c, &w, &b](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, work: &w Dir, build: &b [byte], k: int) -> [heap, exec(""), clock, poll] buffer.Buffer {
+    var why = buffer.empty(heap, 256);
+    if k == 0 {
+        let (code, out) = token(heap, exec, clock, work, build, at_most(), "");
+        borrow out as &o in {
+            let made = token_of(buffer.bytes(o));
+            why = judge.check(heap, why, code == 0, "the exit status is not 0");
+            why = judge.check(heap, why, len(made) == 2 * 16384, "the token is not 16,384 bytes");
+            if len(made) > 0 {
+                // Appending to it makes a longer token, so the answer is the bound's refusal; never `token.malformed`.
+                let (back, again) = token(heap, exec, clock, work, build, 0, made);
+                borrow again as &a in {
+                    why = refused(heap, why, back, buffer.bytes(a));
+                }
+                buffer.drop(heap, again);
+            }
+        }
+        buffer.drop(heap, out);
+    } else if k == 1 || k == 2 {
+        var scope = at_most() + 1;
+        if k == 2 {
+            scope = 20000;
+        }
+        let (code, out) = token(heap, exec, clock, work, build, scope, "");
+        borrow out as &o in {
+            why = refused(heap, why, code, buffer.bytes(o));
+        }
+        buffer.drop(heap, out);
+    } else {
+        let (code, out) = token(heap, exec, clock, work, build, 100, "");
+        borrow out as &o in {
+            let made = token_of(buffer.bytes(o));
+            why = judge.check(heap, why, code == 0 && len(made) > 0, "no token was printed");
+            if len(made) > 0 {
+                let (back, again) = token(heap, exec, clock, work, build, 0, made);
+                borrow again as &a in {
+                    why = judge.check(heap, why, back == 0 && len(token_of(buffer.bytes(a))) > len(made), "the token was not appended to");
+                }
+                buffer.drop(heap, again);
+            }
+        }
+        buffer.drop(heap, out);
+    }
+    return why;
+}
+
+fn all[&h, &f, &x, &c, &g, &i](heap: &!h Heap, fs: &f Fs(""), exec: &x Exec(""), clock: &c Clock, build: &g [byte], io: &!i Io) -> [heap, fs_read(""), exec(""), clock, poll, dir_read, io_write, err_write] int {
+    var failed = 0;
+    match open_dir(fs, build) {
+        DirOpened::Failed(errno) => {
+            devtool.err_line(io, "token_long", build, " cannot be opened");
+            return 1;
+        }
+        DirOpened::Ok(opened) => {
+            var held = opened;
+            borrow held as &w in {
+                var k = 0;
+                while k < devtool.entries(names()) {
+                    io.write_all(io, "test ");
+                    io.write_all(io, devtool.entry(names(), k));
+                    io.write_all(io, " ... ");
+                    let why = run_case(heap, exec, clock, w, build, k);
+                    borrow why as &y in {
+                        if judge.size_of(y) == 0 {
+                            io.write_all(io, "ok\n");
+                        } else {
+                            failed = failed + 1;
+                            io.write_all(io, "FAIL\n");
+                            io.write_all(io, buffer.bytes(y));
+                        }
+                    }
+                    buffer.drop(heap, why);
+                    k = k + 1;
+                }
+            }
+            dir_close(held);
+        }
+    }
+    if failed > 0 {
+        io.write_all(io, "token_long: FAILED\n");
+        return 1;
+    }
+    io.write_all(io, "token_long: ok\n");
+    return 0;
+}
+
+fn usage[&i](io: &!i Io) -> [err_write] int {
+    io.error_all(io, "usage: token_long --build /abs/path/to/build   (run in the repository's root)\n");
+    return 2;
+}
+
+fn body[&h, &g, &f, &x, &c, &i](heap: &!h Heap, args: &g Args, fs: &f Fs(""), exec: &x Exec(""), clock: &c Clock, io: &!i Io) -> [heap, args, fs_read(""), exec(""), clock, poll, dir_read, io_write, err_write] int {
+    if arg_count(args) != 3 || bytes.equal(arg(args, 1), "--build") == false {
+        return usage(io);
+    }
+    let build = arg(args, 2);
+    if len(build) == 0 || int_of(build[0]) != '/' || fs_covers(fs, build) == false {
+        return usage(io);
+    }
+    return all(heap, fs, exec, clock, build, io);
+}
+
+fn main(world: World) -> [] int {
+    let Split { io, ffi, fs, heap, args, out, ports, clock, signals, exec, tty, camera, mic, speaker } = split(world);
+    // No foreign code, no network, no signals, no devices: the built `token` as a program, and a clock for its deadline.
+    release(ffi);
+    release(out);
+    release(ports);
+    release(signals);
+    release(tty);
+    release(camera);
+    release(mic);
+    release(speaker);
+    var status = 0;
+    borrow mut heap as &!h in {
+        borrow args as &g in {
+            borrow fs as &f in {
+                borrow exec as &x in {
+                    borrow clock as &c in {
+                        borrow mut io as &!i in {
+                            status = body(h, g, f, x, c, i);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    release(heap);
+    release(args);
+    release(fs);
+    release(exec);
+    release(clock);
+    release(io);
+    return status;
+}

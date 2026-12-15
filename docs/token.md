@@ -71,8 +71,12 @@ hex, so a caller can check it named the key it meant.
 
 ## 4. The rules
 
-The catalogue's existing tags where they fit (`args.*`, `limit.input-too-large` past 8 KiB of input, `io.read-failed`),
-and four new ones, each with a fixture:
+The catalogue's existing tags where they fit (`args.*`, `limit.input-too-large`, `io.read-failed`), and four new ones, each
+with a fixture. `limit.input-too-large` (exit 8) is two bounds: standard input past 8 KiB, and a token that would be
+longer than 16,384 bytes, the most `--on` takes (detail `limit`: `8192` or `16384`). The second is refused before
+anything is printed, so every token `token` prints is one its own `--on` takes back (issue 130; a long `--scope` or
+EFFECT target is how a token gets there). Its test is `tests/conformance/token_long.cho`, which runs the built tool
+at 16,384 bytes and one byte past.
 
 | tag | exit | when | from cancho-token's `append` |
 |---|---|---|---|

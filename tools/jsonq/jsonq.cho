@@ -422,7 +422,9 @@ fn body[&h, &g, &p, &f, &i](heap: &!h Heap, args: &g Args, parsed: &p cli.Parsed
         e = flag_problem(heap, e, "args.conflict", "--keys, --length, --type and --exists exclude each other", "ask one question per call", "--keys --length --type --exists");
     }
     let given = cli.text(args, parsed, table, "pointer");
-    if len(given) > 0 && (int_of(given[0]) == '.' || bytes.find(given, "|") >= 0) {
+    // A string that does not start with `/` and is a jq filter (`.a`, or a pipe) is refused with a tag. A pointer starts with
+    // `/`, and `|` is an ordinary byte in one, so `/a|b` names the member `a|b`.
+    if len(given) > 0 && int_of(given[0]) != '/' && (int_of(given[0]) == '.' || bytes.find(given, "|") >= 0) {
         // A jq filter, not a pointer: refused with a tag rather than guessed
         // at, and the repair names the tool that answers it (D15: jsonq
         // refuses to grow into jq).

@@ -779,7 +779,7 @@ fn a_hash_is_asked_only_of_a_regular_file[&h, &x, &c, &w, &d, &s](heap: &!h Heap
             w = refuses(heap, exec, clock, work, setup, buffer.bytes(s), 4, "path.symlink", w);
         }
         borrow pipe as &s in {
-            w = refuses(heap, exec, clock, work, setup, buffer.bytes(s), 1, "io.read-failed", w);
+            w = refuses(heap, exec, clock, work, setup, buffer.bytes(s), 4, "path.not-regular", w);
         }
         buffer.drop(heap, sub);
         buffer.drop(heap, link);
@@ -1130,8 +1130,12 @@ fn a_dry_run_plans_a_remove_and_changes_nothing[&h, &x, &c, &w, &d, &s](heap: &!
 }
 
 fn only_a_regular_file_is_removed[&h, &x, &c, &w, &d, &s](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, work: &w Dir, dir: &d Dir, setup: &s [byte], why: buffer.Buffer) -> [heap, exec(""), clock, poll, dir_read, file_read] buffer.Buffer {
-    let w = remove_refuses(heap, exec, clock, work, setup, "", plain_hash(), "sub", 2, "io.is-a-directory", why);
-    return remove_refuses(heap, exec, clock, work, setup, "", plain_hash(), "link.txt", 4, "path.symlink", w);
+    var w = remove_refuses(heap, exec, clock, work, setup, "", plain_hash(), "sub", 2, "io.is-a-directory", why);
+    w = remove_refuses(heap, exec, clock, work, setup, "", plain_hash(), "link.txt", 4, "path.symlink", w);
+    // A FIFO is refused by what it is, before any open (which would wait for a writer), and stays where it was.
+    w = system(heap, exec, clock, dir, "mkfifo\npipe", w);
+    w = remove_refuses(heap, exec, clock, work, setup, "", plain_hash(), "pipe", 4, "path.not-regular", w);
+    return judge.check(heap, w, judge.kind_at(dir, "pipe") == dirs.kind_other(), "the FIFO was moved");
 }
 
 fn a_name_too_long_for_its_tombstone_is_a_refusal[&h, &x, &c, &w, &d, &s](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, work: &w Dir, dir: &d Dir, setup: &s [byte], why: buffer.Buffer) -> [heap, exec(""), clock, poll, dir_read, dir_write, file_read, file_write] buffer.Buffer {

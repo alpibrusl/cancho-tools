@@ -175,15 +175,10 @@ class IoHints(unittest.TestCase):
                 fx.cleanup()
 
     def test_a_read_the_system_fails_carries_the_default_hint(self):
-        # Reading a FIFO's size (move --if-sha256 opens nothing it cannot hash) and /proc/self/mem (EIO or EINVAL):
-        # the rule is io.read-failed, the sentence the same as for a write.
+        # Reading /proc/self/mem (EIO or EINVAL): the rule is io.read-failed, the sentence the same as for a write.
+        # (A FIFO under move --if-sha256 is path.not-regular now, before any read: tests/conformance/move.cho.)
         fx = Fixture()
         try:
-            os.mkfifo(fx.root / "pipe")
-            p = self.run_in(fx, "move", ["--if-sha256", "0" * 64, "pipe", "moved"])
-            errors = errors_of(p.stdout)
-            self.assertEqual(errors[0]["rule"], "io.read-failed")
-            self.assertEqual(self.check("move pipe", errors), "the operating system failed the operation")
             p = subprocess.run([binary("peek"), "/proc/self/mem"], capture_output=True, cwd=fx.root, timeout=30)
             errors = errors_of(p.stdout)
             self.assertEqual(errors[0]["rule"], "io.read-failed")

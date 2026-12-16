@@ -183,6 +183,10 @@ fn body[&h, &g, &p, &f, &x, &c, &i](heap: &!h Heap, args: &g Args, parsed: &p cl
     }
     if most_in > size_ceiling() {
         e = flag_problem(heap, e, "args.bad-value", "--max-stdin is above the ceiling", "67108864 is the most this tool holds", "--max-stdin");
+    } else if cli.has(parsed, table, "max-stdin") && !cli.has(parsed, table, "stdin") {
+        // --max-stdin bounds the standard input that --stdin passes: without --stdin it does nothing, so it is refused
+        // before the program is started or any input is read. A value that is wrong in itself is reported as that.
+        e = flag_problem(heap, e, "args.conflict", "--max-stdin bounds the standard input that --stdin passes, and --stdin was not given", "give --stdin to pass standard input to the program, or leave out --max-stdin", "--max-stdin");
     }
     let (root, after_root) = path.root(heap, args, cli.text(args, parsed, table, "root"), cli.value_index(parsed, table, "root"), e);
     e = after_root;
@@ -386,15 +390,9 @@ fn run[&h, &g, &f, &x, &c, &i](heap: &!h Heap, args: &g Args, fs: &f Fs(""), exe
         return describe.answer(heap, io, which, tool(), built());
     }
     let (parsed, e) = cli.parse(heap, args, flag_table(), fail.empty_in(heap, extra()));
-    var errs = e;
     var status = 0;
     borrow parsed as &p in {
-        // --max-stdin bounds the standard input that --stdin passes: without --stdin it does nothing, so it is refused
-        // here, before the program is started or any input is read.
-        if cli.has(p, flag_table(), "max-stdin") && !cli.has(p, flag_table(), "stdin") {
-            errs = flag_problem(heap, errs, "args.conflict", "--max-stdin bounds the standard input that --stdin passes, and --stdin was not given", "give --stdin to pass standard input to the program, or leave out --max-stdin", "--max-stdin");
-        }
-        status = body(heap, args, p, fs, exec, clock, io, errs);
+        status = body(heap, args, p, fs, exec, clock, io, e);
     }
     cli.drop(heap, parsed);
     return status;

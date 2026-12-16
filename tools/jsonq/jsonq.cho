@@ -374,8 +374,8 @@ fn answer[&h, &g, &p, &s, &n](heap: &!h Heap, args: &g Args, parsed: &p cli.Pars
         let offset = json.error_position(nodes);
         let (line, column) = position(src, offset);
         let reason = json.error_message(json.error_code(nodes));
-        if bytes.equal(reason, "nesting too deep") {
-            var w = fail.open_in(heap, own_rules(), "limit.nesting-too-deep", "the document is valid JSON but nested deeper than jsonq holds", "this document is not broken: jsonq holds at most the json-depth levels introspect declares; read it with a tool that has no such cap, such as jq -c");
+        if json.error_code(nodes) == nesting_code() {
+            var w = fail.open_in(heap, own_rules(), "limit.nesting-too-deep", "the document is nested deeper than jsonq holds, so it was not read past that depth", "jsonq holds at most the json-depth levels introspect declares; the depth is not an error in the document, so read it with a tool that has no such cap");
             w = fail.no_repair(heap, w);
             w = fail.detail_open(heap, w);
             w = json.put_key(heap, w, "path");
@@ -574,4 +574,10 @@ fn main(world: World) -> [] int {
 
 fn own_rules() -> [] &static [byte] {
     return "limit.nesting-too-deep|8|never|a valid JSON document nested deeper than the json-depth limit introspect declares";
+}
+
+// std.json's error code for a document nested deeper than its 128 levels (std/json.cho, err_depth): the one parse
+// error that is not the document's fault.
+fn nesting_code() -> [] int {
+    return 7;
 }

@@ -214,6 +214,11 @@ def fixtures(fx):
 
     # Queries.
     add("jsonq", "parse.json", ["bad.json"])
+
+    def deep_json():
+        (fx.root / "deep.json").write_bytes(b"[" * 129 + b"]" * 129)
+
+    add("jsonq", "limit.nesting-too-deep", ["deep.json"], setup=deep_json)
     add("jsonq", "query.bad-pointer", ["-p", "a/b", "doc.json"])
     add("jsonq", "query.no-such-path", ["-p", "/zz", "doc.json"])
     add("jsonq", "query.wrong-kind", ["--keys", "-p", "/a", "doc.json"])

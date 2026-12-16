@@ -157,6 +157,7 @@
     "message_of",
     "name_of",
     "nearest",
+    "nesting_code",
     "next_point",
     "ok",
     "opened",
@@ -195,5 +196,5 @@
     "width_of",
     "writes"
   ],
-  "functions": 241
+  "functions": 242
 }

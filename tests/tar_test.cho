@@ -748,3 +748,51 @@ pub fn test_an_empty_pax_path_keeps_the_name_in_the_scanner[&h](heap: &!h Heap) 
     buffer.drop(heap, t);
     return 0;
 }
+
+pub fn test_a_v7_entry_named_with_a_slash_is_a_directory[&h](heap: &!h Heap) -> [heap] int {
+    // The old V7 form: a regular-file header (type NUL) whose name ends in `/`, then a file beneath it.
+    var t = buffer.empty(heap, 2048);
+    let (t1, w1) = tar.header(heap, t, "docs/", 0, false, 493);
+    t = tar.body_of(heap, t1, "");
+    let (t2, w2) = tar.header(heap, t, "docs/plan.txt", 5, false, 420);
+    t = tar.body_of(heap, t2, "hello");
+    t = tar.finish(heap, t);
+    borrow t as &d in {
+        let e = tar.parse(heap, buffer.bytes(d), 100);
+        borrow e as &r in {
+            test.assert_eq(tar.failure(r), 0);
+            test.assert_eq(tar.count(r), 2);
+            test.assert(bytes.equal(tar.name(r, 0), "docs"));
+            test.assert_eq(tar.kind(r, 0), 2);
+            test.assert(bytes.equal(tar.name(r, 1), "docs/plan.txt"));
+            test.assert_eq(tar.kind(r, 1), 1);
+        }
+        tar.drop(heap, e);
+    }
+    buffer.drop(heap, t);
+    return 0;
+}
+
+pub fn test_a_v7_entry_named_with_a_slash_is_a_directory_in_the_scanner[&h](heap: &!h Heap) -> [heap] int {
+    // The same V7 archive read a piece at a time, as `archive --op list` reads it.
+    var t = buffer.empty(heap, 2048);
+    let (t1, w1) = tar.header(heap, t, "docs/", 0, false, 493);
+    t = tar.body_of(heap, t1, "");
+    let (t2, w2) = tar.header(heap, t, "docs/plan.txt", 5, false, 420);
+    t = tar.body_of(heap, t2, "hello");
+    t = tar.finish(heap, t);
+    borrow t as &d in {
+        let sc = tar.scan_open(heap, 100);
+        let (next, found) = tar.scan_feed(heap, sc, buffer.bytes(d), tar.entries_empty(heap));
+        borrow found as &fr in {
+            test.assert_eq(tar.count(fr), 2);
+            test.assert(bytes.equal(tar.name(fr, 0), "docs"));
+            test.assert_eq(tar.kind(fr, 0), 2);
+            test.assert_eq(tar.kind(fr, 1), 1);
+        }
+        tar.drop(heap, found);
+        tar.scan_drop(heap, next);
+    }
+    buffer.drop(heap, t);
+    return 0;
+}

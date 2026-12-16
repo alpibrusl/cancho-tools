@@ -38,7 +38,7 @@ import toolbox.place;
 import toolbox.text;
 
 fn flag_table() -> [] &static [byte] {
-    return "root||path|root||resolve PATH relative to this directory and refuse paths outside it;lines|n|text|none|1:100|the lines A:B to return, 1-based and inclusive, A: runs to the end of the file or the budget;bytes|c|text|none||the bytes A:B to return, 0-based and end-exclusive;max-bytes||nat|none|65536|the most text returned, past it the answer is truncated with a next cursor (ceiling 16777216);max-line-bytes||nat|none|1048576|the longest line returned whole, a longer one is limit.line-too-long (ceiling 16777216);count-lines||bool|none||read to the end and report total_lines;format||choice:json/text|none|json|json for a program, text (cat -n) for a person";
+    return "root||path|root||resolve PATH relative to this directory and refuse paths outside it;lines|n|text|none|1:100|the lines A:B to return, 1-based and inclusive, A: runs to the end of the file or the budget;bytes|c|text|none||the bytes A:B to return, 0-based and end-exclusive;max-bytes||nat|none|65536|the most text returned, past it the answer is truncated with a next cursor (ceiling 16777216);max-line-bytes||nat|none|1048576|the longest line returned whole, a longer one is limit.line-too-long (ceiling 16777216);count-lines||bool|none||applies to --lines: read to the end and report total_lines;format||choice:json/text|none|json|json for a program, text (cat -n) for a person";
 }
 
 fn tool() -> [] describe.Tool {
@@ -373,6 +373,8 @@ fn body[&h, &g, &p, &f, &i](heap: &!h Heap, args: &g Args, parsed: &p cli.Parsed
     let text_mode = bytes.equal(cli.text(args, parsed, table, "format"), "text");
     if cli.has(parsed, table, "lines") && cli.has(parsed, table, "bytes") {
         e = flag_problem(heap, e, "args.conflict", "--lines and --bytes exclude each other", "ask for lines or for bytes", "--lines --bytes");
+    } else if cli.has(parsed, table, "bytes") && cli.has(parsed, table, "count-lines") {
+        e = flag_problem(heap, e, "args.conflict", "--count-lines counts lines, and a --bytes range reads no line structure", "drop --bytes, or drop --count-lines; --count-lines applies to --lines", "--bytes --count-lines");
     }
     if cli.has(parsed, table, "bytes") {
         let (a, b) = range(cli.text(args, parsed, table, "bytes"), false);

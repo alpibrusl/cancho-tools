@@ -157,11 +157,13 @@
     "message_of",
     "name_of",
     "nearest",
+    "nesting_code",
     "next_point",
     "ok",
     "opened",
     "operand_count",
     "operand_index",
+    "own_rules",
     "parse_nat",
     "plain_byte",
     "point_width",
@@ -194,5 +196,5 @@
     "width_of",
     "writes"
   ],
-  "functions": 241
+  "functions": 242
 }

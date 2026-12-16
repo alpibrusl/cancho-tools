@@ -190,6 +190,7 @@
     "sentences",
     "shell_builtin",
     "shown",
+    "sidecar",
     "size",
     "size$int",
     "slash",
@@ -210,5 +211,5 @@
     "would_block",
     "writes"
   ],
-  "functions": 269
+  "functions": 270
 }

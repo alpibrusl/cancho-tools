@@ -373,6 +373,8 @@ fn body[&h, &g, &p, &f, &i](heap: &!h Heap, args: &g Args, parsed: &p cli.Parsed
     let text_mode = bytes.equal(cli.text(args, parsed, table, "format"), "text");
     if cli.has(parsed, table, "lines") && cli.has(parsed, table, "bytes") {
         e = flag_problem(heap, e, "args.conflict", "--lines and --bytes exclude each other", "ask for lines or for bytes", "--lines --bytes");
+    } else if cli.has(parsed, table, "bytes") && cli.has(parsed, table, "count-lines") {
+        e = flag_problem(heap, e, "args.conflict", "--count-lines counts lines, and a --bytes range reads no line structure", "drop --bytes, or drop --count-lines; --count-lines applies to --lines", "--bytes --count-lines");
     }
     if cli.has(parsed, table, "bytes") {
         let (a, b) = range(cli.text(args, parsed, table, "bytes"), false);
@@ -465,11 +467,7 @@ fn run[&h, &g, &f, &i](heap: &!h Heap, args: &g Args, fs: &f Fs(""), io: &!i Io)
     let (parsed, e) = cli.parse(heap, args, flag_table(), fail.empty(heap));
     var status = 0;
     borrow parsed as &p in {
-        if cli.has(p, flag_table(), "bytes") && cli.has(p, flag_table(), "count-lines") {
-            status = refuse_conflict(heap, e, io);
-        } else {
-            status = body(heap, args, p, fs, io, e);
-        }
+        status = body(heap, args, p, fs, io, e);
     }
     cli.drop(heap, parsed);
     return status;
@@ -495,15 +493,5 @@ fn main(world: World) -> [] int {
     release(args);
     release(fs);
     release(io);
-    return status;
-}
-
-fn refuse_conflict[&h, &i](heap: &!h Heap, e: fail.Errors, io: &!i Io) -> [heap, io_write, err_write] int {
-    let e2 = flag_problem(heap, e, "args.conflict", "--count-lines counts lines, and a --bytes range reads no line structure", "drop --bytes, or drop --count-lines; --count-lines applies to --lines", "--bytes --count-lines");
-    var status = 0;
-    borrow e2 as &er in {
-        status = out.respond(heap, io, "peek", "peek.v1", "0.1.0", "{}", "", er, false, "", 0);
-    }
-    fail.drop(heap, e2);
     return status;
 }

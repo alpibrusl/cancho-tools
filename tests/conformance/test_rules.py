@@ -203,6 +203,8 @@ def fixtures(fx):
         fx.held = f
 
     add("write", "conflict.locked", ["--if-sha256", "0" * 64, "--stdin", "plain.txt"], setup=hold_lock)
+    # A lock sidecar is never a file write replaces: writers hold it while they work.
+    add("write", "path.bad-name", ["--if-sha256", "0" * 64, "--stdin", "plain.txt.cancho-lock"])
     add("replace", "conflict.locked", ["--old", "alpha", "--new", "b", "plain.txt"], setup=hold_lock)
     add("move", "conflict.locked", ["plain.txt", "moved.txt"], setup=hold_lock)
     # A rule `move` and `write --create` share: a filesystem that cannot rename without replacing. CI has none, so

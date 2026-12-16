@@ -1,9 +1,9 @@
 {
-  "op_id": "231387ee0036f11bf44d633843b773f1ec27c08e1212974223e5b507b90ac2ba",
+  "op_id": "f65e9cabd32a10ac3d21dc09ab1b20ea560352ff3dcb640b89ae1f6cc4fb18bb",
   "operation": {
     "kind": "AddFunction",
     "sig_id": "c0ed81cf59c144f66dc028d30242d15dc6d9792c269d2ff5571615c7e3e8cfbe",
-    "stage_id": "85876d40030dfa808e94120928fc6beca26aeff7f468d3ac3dd5c0eed03ac497",
+    "stage_id": "a37937d5944fc4178e1b475435d48e84a419caa586758445279689e37231de9c",
     "effects": [
       "args",
       "heap"

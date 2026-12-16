@@ -796,16 +796,18 @@ fn header_step[&h, &x, &y](heap: &!h Heap, hdr: &x [byte], st: &!y [int], side: 
         p = buffer.empty(heap, 1);
         st[c_has_pending()] = 0;
         var flagged = 0;
+        var kind = kind_of(flag);
         borrow raw as &r in {
             if unsafe_name(buffer.bytes(r)) {
                 flagged = 1;
             }
+            kind = kind_named(flag, buffer.bytes(r));
             buffer.drop(heap, c);
             c = normalised(heap, buffer.bytes(r));
         }
         buffer.drop(heap, raw);
         st[c_held()] = 1;
-        st[c_kind()] = kind_of(flag);
+        st[c_kind()] = kind;
         st[c_size()] = size;
         st[c_mode()] = mode;
         st[c_flagged()] = flagged;

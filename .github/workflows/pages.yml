@@ -35,6 +35,12 @@ jobs:
           curl -fsSL https://raw.githubusercontent.com/alpibrusl/cancho/main/scripts/install.sh | sh -s "${{ steps.pin.outputs.rev }}"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
+      # `token` signs with cancho-token's src/token.cho, which scripts/deps.sh checks out into deps/
+      # at the TOKEN_REV ci.yml names; without it `cancho build` cannot find deps/cancho-token.
+      - name: cancho-token, at the commit TOKEN_REV names
+        working-directory: tools
+        run: sh scripts/deps.sh
+
       - name: Build every tool
         working-directory: tools
         run: cancho build

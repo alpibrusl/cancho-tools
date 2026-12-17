@@ -87,7 +87,8 @@ jobs:
 
       # The conformance tests in cancho, every tests/conformance/*.cho (the others are still Python; a new one is
       # written in cancho). Like the dev programs they have no PATH, so each is given the built tools' directory and
-      # strace: every one takes `--build DIR [--strace PATH]`. All run, however the earlier ones ended.
+      # strace: every one takes `--build DIR`, and one whose source holds the string "--strace" (a program that uses strace,
+      # such as write_create and move) is given `--strace PATH` too. All run, however the earlier ones ended.
       - name: The conformance tests written in cancho (tests/conformance/*.cho)
         working-directory: tools
         run: |
@@ -96,7 +97,9 @@ jobs:
             n=$(basename "$t" .cho)
             echo "::group::$n"
             if cancho build "$t" dev/lib/*.cho contract/*.cho --std -o "build/dev/$n"; then
-              "build/dev/$n" --build "$PWD/build" --strace "$(command -v strace)" || { echo "::error::$t failed"; bad=1; }
+              set -- --build "$PWD/build"
+              if grep -q '"--strace"' "$t"; then set -- "$@" --strace "$(command -v strace)"; fi
+              "build/dev/$n" "$@" || { echo "::error::$t failed"; bad=1; }
             else
               echo "::error::$t does not build"; bad=1
             fi

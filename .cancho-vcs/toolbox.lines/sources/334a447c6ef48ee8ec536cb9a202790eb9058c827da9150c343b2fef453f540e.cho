@@ -17,7 +17,8 @@ module toolbox.lines;
 //
 //     var r = lines.start(heap, cap);
 //     loop: let (r2, s) = lines.next(heap, r); r = r2;
-//           s == lines.need()  -> r = lines.fill_file(r, handle) (or fill_stdin)
+//           s == lines.need()  -> r = lines.fill_file(r, handle) (or fill_stdin,
+//                                  or fill_bytes with bytes already in memory)
 //           s == lines.line()  -> use lines.text(&r), lines.number(&r), …
 //           s == lines.long()  -> lines.length(&r) is how long it was
 //           s == lines.done()  -> stop
@@ -285,4 +286,28 @@ pub fn fill_stdin[&h, &i](heap: &!h Heap, r: Lines, io: &!i Io) -> [heap, io_rea
         }
     }
     return Lines { chunk: c, pos: 0, held: held, cap: cap, seen: seen, begin: begin, count: count, over: over, ended: e, newline: newline, ready: ready, read: read + got, nul: z, failed: failed, viewing: false, view_from: 0, view_to: 0 };
+}
+
+// Refill from bytes the caller already holds, such as text a decoder made from
+// another format. Call only after `next` answered `need`. The bytes are copied,
+// so the caller may reuse them at once; an empty slice says the source has no
+// more, as an end of file does. A piece larger than `chunk_size()` is held
+// whole: memory is then the largest piece given, plus the longest line.
+pub fn fill_bytes[&h, &d](heap: &!h Heap, r: Lines, data: &d [byte]) -> [heap] Lines {
+    let Lines { chunk, pos, held, cap, seen, begin, count, over, ended, newline, ready, read, nul, failed, viewing, view_from, view_to } = r;
+    var c = chunk;
+    var e = ended;
+    var z = nul;
+    borrow mut c as &!cw in {
+        buffer.clear(cw);
+    }
+    if len(data) == 0 {
+        e = true;
+    } else {
+        c = buffer.append(heap, c, data);
+        if any_nul(data) {
+            z = true;
+        }
+    }
+    return Lines { chunk: c, pos: 0, held: held, cap: cap, seen: seen, begin: begin, count: count, over: over, ended: e, newline: newline, ready: ready, read: read + len(data), nul: z, failed: failed, viewing: false, view_from: 0, view_to: 0 };
 }

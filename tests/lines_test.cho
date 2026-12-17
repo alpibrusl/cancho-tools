@@ -5,10 +5,9 @@ import std.bytes;
 import std.test;
 import toolbox.lines;
 
-// No file is opened here; the reader is driven from a buffer the test
-// fills by hand through `feed`, which is what `fill_file` does with a
-// read. The file-backed path is exercised by the tools' conformance
-// tests.
+// No file is opened here: the reader is fed by `fill_bytes`, which takes the
+// place of a read. The file-backed path is exercised by the tools'
+// conformance tests.
 pub fn test_reader_names_its_states() -> [] int {
     test.assert(lines.need() != lines.line());
     test.assert(lines.line() != lines.done());
@@ -21,5 +20,127 @@ pub fn test_an_empty_reader_needs_input[&h](heap: &!h Heap) -> [heap] int {
     let (r2, s) = lines.next(heap, r);
     test.assert_eq(s, lines.need());
     lines.drop(heap, r2);
+    return 0;
+}
+
+pub fn test_an_empty_fill_ends_the_input[&h](heap: &!h Heap) -> [heap] int {
+    let r = lines.start(heap, 16);
+    let (r2, s) = lines.next(heap, r);
+    test.assert_eq(s, lines.need());
+    let r3 = lines.fill_bytes(heap, r2, "");
+    let (r4, s2) = lines.next(heap, r3);
+    test.assert_eq(s2, lines.done());
+    borrow r4 as &rr in {
+        test.assert_eq(lines.bytes_read(rr), 0);
+    }
+    lines.drop(heap, r4);
+    return 0;
+}
+
+// A line split across two pieces is held and answered whole; the last line
+// has no newline.
+pub fn test_lines_cross_pieces[&h](heap: &!h Heap) -> [heap] int {
+    let r0 = lines.start(heap, 16);
+    let (r1, s1) = lines.next(heap, r0);
+    test.assert_eq(s1, lines.need());
+    let r2 = lines.fill_bytes(heap, r1, "ab\ncd");
+    let (r3, s3) = lines.next(heap, r2);
+    test.assert_eq(s3, lines.line());
+    borrow r3 as &rr in {
+        test.assert(bytes.equal(lines.text(rr), "ab"));
+        test.assert_eq(lines.number(rr), 1);
+        test.assert(lines.newline(rr));
+    }
+    let (r4, s4) = lines.next(heap, r3);
+    test.assert_eq(s4, lines.need());
+    let r5 = lines.fill_bytes(heap, r4, "e\nf");
+    let (r6, s6) = lines.next(heap, r5);
+    test.assert_eq(s6, lines.line());
+    borrow r6 as &rr in {
+        test.assert(bytes.equal(lines.text(rr), "cde"));
+        test.assert_eq(lines.number(rr), 2);
+        test.assert_eq(lines.offset(rr), 3);
+    }
+    let (r7, s7) = lines.next(heap, r6);
+    test.assert_eq(s7, lines.need());
+    let r8 = lines.fill_bytes(heap, r7, "");
+    let (r9, s9) = lines.next(heap, r8);
+    test.assert_eq(s9, lines.line());
+    borrow r9 as &rr in {
+        test.assert(bytes.equal(lines.text(rr), "f"));
+        test.assert(!lines.newline(rr));
+        test.assert_eq(lines.offset(rr), 7);
+    }
+    let (r10, s10) = lines.next(heap, r9);
+    test.assert_eq(s10, lines.done());
+    borrow r10 as &rr in {
+        test.assert_eq(lines.bytes_read(rr), 8);
+        test.assert_eq(lines.consumed(rr), 8);
+    }
+    lines.drop(heap, r10);
+    return 0;
+}
+
+// A line over the cap is answered as long, with its whole length, and the
+// next line is read as usual.
+pub fn test_a_long_line_is_measured_not_clipped[&h](heap: &!h Heap) -> [heap] int {
+    let r0 = lines.start(heap, 4);
+    let (r1, s1) = lines.next(heap, r0);
+    test.assert_eq(s1, lines.need());
+    let r2 = lines.fill_bytes(heap, r1, "abcdefg\nok\n");
+    let (r3, s3) = lines.next(heap, r2);
+    test.assert_eq(s3, lines.long());
+    borrow r3 as &rr in {
+        test.assert_eq(lines.length(rr), 7);
+    }
+    let (r4, s4) = lines.next(heap, r3);
+    test.assert_eq(s4, lines.line());
+    borrow r4 as &rr in {
+        test.assert(bytes.equal(lines.text(rr), "ok"));
+        test.assert_eq(lines.number(rr), 2);
+    }
+    let (r5, s5) = lines.next(heap, r4);
+    test.assert_eq(s5, lines.need());
+    let r6 = lines.fill_bytes(heap, r5, "");
+    let (r7, s7) = lines.next(heap, r6);
+    test.assert_eq(s7, lines.done());
+    borrow r7 as &rr in {
+        test.assert(!lines.saw_nul(rr));
+    }
+    lines.drop(heap, r7);
+    return 0;
+}
+
+// A piece larger than one chunk is held whole, and a NUL in it is noticed.
+pub fn test_a_large_piece_and_a_nul[&h](heap: &!h Heap) -> [heap] int {
+    var big = buffer.empty(heap, 16);
+    var i = 0;
+    while i < lines.chunk_size() + 10 {
+        big = buffer.push(heap, big, byte_of(120));
+        i = i + 1;
+    }
+    big = buffer.push(heap, big, byte_of(10));
+    big = buffer.push(heap, big, byte_of(0));
+    big = buffer.push(heap, big, byte_of(10));
+    let r0 = lines.start(heap, lines.chunk_size() + 20);
+    let (r1, s1) = lines.next(heap, r0);
+    test.assert_eq(s1, lines.need());
+    var r2 = r1;
+    borrow big as &b in {
+        r2 = lines.fill_bytes(heap, r2, buffer.bytes(b));
+    }
+    buffer.drop(heap, big);
+    let (r3, s3) = lines.next(heap, r2);
+    test.assert_eq(s3, lines.line());
+    borrow r3 as &rr in {
+        test.assert_eq(lines.length(rr), lines.chunk_size() + 10);
+        test.assert(lines.saw_nul(rr));
+    }
+    let (r4, s4) = lines.next(heap, r3);
+    test.assert_eq(s4, lines.line());
+    borrow r4 as &rr in {
+        test.assert_eq(lines.length(rr), 1);
+    }
+    lines.drop(heap, r4);
     return 0;
 }

@@ -188,12 +188,17 @@ fn all[&h, &f, &x, &c, &g, &i](heap: &!h Heap, fs: &f Fs(""), exec: &x Exec(""),
 }
 
 fn usage[&i](io: &!i Io) -> [err_write] int {
-    io.error_all(io, "usage: token_long --build /abs/path/to/build   (run in the repository's root)\n");
+    io.error_all(io, "usage: token_long --build /abs/path/to/build [--strace PATH]   (run in the repository's root)\n");
     return 2;
 }
 
 fn body[&h, &g, &f, &x, &c, &i](heap: &!h Heap, args: &g Args, fs: &f Fs(""), exec: &x Exec(""), clock: &c Clock, io: &!i Io) -> [heap, args, fs_read(""), exec(""), clock, poll, dir_read, io_write, err_write] int {
-    if arg_count(args) != 3 || bytes.equal(arg(args, 1), "--build") == false {
+    // `--strace PATH` is taken and not used: every program of tests/conformance may be given it (ci.yml runs them alike).
+    let n = arg_count(args);
+    if n != 3 && n != 5 || bytes.equal(arg(args, 1), "--build") == false {
+        return usage(io);
+    }
+    if n == 5 && bytes.equal(arg(args, 3), "--strace") == false {
         return usage(io);
     }
     let build = arg(args, 2);

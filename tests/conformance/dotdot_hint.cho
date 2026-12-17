@@ -1,0 +1,234 @@
+edition 12;
+module tests.dotdot_hint;
+
+import std.buffer;
+import std.bytes;
+import std.io;
+import dev.devio;
+import dev.devtool;
+import dev.judge;
+import dev.race;
+
+// `tests/conformance/dotdot_hint` -- `path.dotdot` says what to do instead (cancho-tools#62, cancho-table#107).
+// A path with a `..` component is refused, and the hint names the two ways out that exist: run the tool in the
+// directory that holds the file, or give `--root DIR` and name the file relative to it. The built tools are run as
+// processes and judged from outside: the exit status and the JSON they print.
+//
+//     build/dev/dotdot_hint --build "$PWD/build"
+//
+// On every tool that takes a path: the refusal is `path.dotdot`, exit status 2, with the message it had; the hint
+// names `--root DIR` and the tool has a `--root` flag (a hint must not send a person to a flag that is not there);
+// the reason is still in the hint. Exit: 0 no case failed; 1 one did; 2 bad usage.
+//
+// Every program of tests/conformance takes `--build DIR` and may be given `--strace PATH`, which this one does not use.
+
+fn why_text() -> [] &static [byte] {
+    return "a symlink makes `a/link/../b` something other than `a/b`";
+}
+
+fn ways() -> [] &static [byte] {
+    return "run the tool in the directory that holds it, or give --root DIR and name the file relative to DIR";
+}
+
+// The scratch directory, beneath the build directory: made before the cases and removed after them.
+fn scratch() -> [] &static [byte] {
+    return "dotdot-hint";
+}
+
+// The tools that take a path, one case each: the tool's name, then its arguments, `X` standing for the path.
+fn cases() -> [] &static [byte] {
+    return "seek gamma X\nwrite --create --stdin X\nreplace --old alpha --new ALPHA X\npeek X\njsonq X\ntally X\nhash X\nlist X\nmove X moved.txt";
+}
+
+// The arguments of case `line` after `--root <root>`, `\n`-joined, with `X` the path `sub/../plain.txt`.
+fn args_of[&h, &l, &r](heap: &!h Heap, line: &l [byte], root: &r [byte]) -> [heap] buffer.Buffer {
+    var b = buffer.append(heap, buffer.append(heap, buffer.empty(heap, 256), "--root\n"), root);
+    let words = bytes.count_byte(line, 32) + 1;
+    var n = 2;
+    while n <= words {
+        b = buffer.push(heap, b, byte_of('\n'));
+        let word = bytes.field(line, 32, n);
+        if bytes.equal(word, "X") {
+            b = buffer.append(heap, b, "sub/../plain.txt");
+        } else {
+            b = buffer.append(heap, b, word);
+        }
+        n = n + 1;
+    }
+    return b;
+}
+
+// The first line of `out`: a streaming tool writes more than one.
+fn first_line[&o](out: &o [byte]) -> [] &o [byte] {
+    let at = bytes.find(out, "\n");
+    if at < 0 {
+        return out;
+    }
+    return out[0..at];
+}
+
+// Case `line`: its problems, "" when it passed.
+fn run_case[&h, &x, &c, &w, &b, &l, &r](heap: &!h Heap, exec: &x Exec(""), clock: &c Clock, work: &w Dir, build: &b [byte], line: &l [byte], root: &r [byte]) -> [heap, exec(""), clock, poll] buffer.Buffer {
+    let tool = bytes.field(line, 32, 1);
+    var why = buffer.empty(heap, 256);
+    let args = args_of(heap, line, root);
+    borrow args as &a in {
+        let (code, out) = race.tool(heap, exec, clock, work, build, tool, buffer.bytes(a), "");
+        borrow out as &o in {
+            let err = first_line(buffer.bytes(o));
+            why = judge.check(heap, why, code == 2, "the exit status is not 2");
+            why = judge.check(heap, why, race.holds(err, "\"rule\":\"path.dotdot\""), "the refusal is not path.dotdot");
+            why = judge.check(heap, why, race.holds(err, "\"message\":\"the path has a `..` component\""), "the message is not the one it had");
+            why = judge.check(heap, why, race.holds(err, ways()), "the hint does not name the two ways out");
+            why = judge.check(heap, why, race.holds(err, why_text()), "the hint no longer says why");
+        }
+        buffer.drop(heap, out);
+    }
+    buffer.drop(heap, args);
+    let (shown, said) = race.tool(heap, exec, clock, work, build, tool, "introspect", "");
+    borrow said as &s in {
+        why = judge.check(heap, why, shown == 0 && race.holds(buffer.bytes(s), "\"name\":\"--root\""), "the hint names --root and the tool has none");
+    }
+    buffer.drop(heap, said);
+    return why;
+}
+
+// The files of the cases, beneath `build/<scratch>/root`: plain.txt, doc.json, words.txt and the directory sub. 0 or an errno.
+fn make_files[&w](work: &w Dir) -> [dir_read, dir_write, file_write] int {
+    let root = "dotdot-hint/root";
+    match race.made(work, "dotdot-hint/root/sub") {
+        DirOpened::Failed(errno) => {
+            return errno;
+        }
+        DirOpened::Ok(sub) => {
+            dir_close(sub);
+        }
+    }
+    match race.made(work, root) {
+        DirOpened::Failed(errno) => {
+            return errno;
+        }
+        DirOpened::Ok(made) => {
+            var held = made;
+            var e = 0;
+            borrow held as &d in {
+                e = judge.make(d, "plain.txt", "alpha\n");
+                if e == 0 {
+                    e = judge.make(d, "doc.json", "{}\n");
+                }
+                if e == 0 {
+                    e = judge.make(d, "words.txt", "alpha\n");
+                }
+            }
+            dir_close(held);
+            return e;
+        }
+    }
+}
+
+fn all[&h, &f, &x, &c, &g, &i](heap: &!h Heap, fs: &f Fs(""), exec: &x Exec(""), clock: &c Clock, build: &g [byte], io: &!i Io) -> [heap, fs_read(""), exec(""), clock, poll, dir_read, dir_write, file_write, io_write, err_write] int {
+    var failed = 0;
+    match open_dir(fs, build) {
+        DirOpened::Failed(errno) => {
+            devtool.err_line(io, "dotdot_hint", build, " cannot be opened");
+            return 1;
+        }
+        DirOpened::Ok(opened) => {
+            var held = opened;
+            borrow held as &w in {
+                devio.remove_tree(heap, w, scratch());
+                if make_files(w) != 0 {
+                    devtool.err_line(io, "dotdot_hint", "the files of the cases", " cannot be made");
+                    failed = 1;
+                } else {
+                    var root = buffer.append(heap, buffer.empty(heap, 256), build);
+                    root = buffer.append(heap, root, "/dotdot-hint/root");
+                    borrow root as &r in {
+                        var k = 0;
+                        while k < devtool.entries(cases()) {
+                            let line = devtool.entry(cases(), k);
+                            io.write_all(io, "test every tool that takes a path says what to do: ");
+                            io.write_all(io, bytes.field(line, 32, 1));
+                            io.write_all(io, " ... ");
+                            let why = run_case(heap, exec, clock, w, build, line, buffer.bytes(r));
+                            borrow why as &y in {
+                                if judge.size_of(y) == 0 {
+                                    io.write_all(io, "ok\n");
+                                } else {
+                                    failed = failed + 1;
+                                    io.write_all(io, "FAIL\n");
+                                    io.write_all(io, buffer.bytes(y));
+                                }
+                            }
+                            buffer.drop(heap, why);
+                            k = k + 1;
+                        }
+                    }
+                    buffer.drop(heap, root);
+                }
+                devio.remove_tree(heap, w, scratch());
+            }
+            dir_close(held);
+        }
+    }
+    if failed > 0 {
+        io.write_all(io, "dotdot_hint: FAILED\n");
+        return 1;
+    }
+    io.write_all(io, "dotdot_hint: ok\n");
+    return 0;
+}
+
+fn usage[&i](io: &!i Io) -> [err_write] int {
+    io.error_all(io, "usage: dotdot_hint --build /abs/path/to/build [--strace PATH]   (run in the repository's root)\n");
+    return 2;
+}
+
+fn body[&h, &g, &f, &x, &c, &i](heap: &!h Heap, args: &g Args, fs: &f Fs(""), exec: &x Exec(""), clock: &c Clock, io: &!i Io) -> [heap, args, fs_read(""), exec(""), clock, poll, dir_read, dir_write, file_write, io_write, err_write] int {
+    let n = arg_count(args);
+    if n != 3 && n != 5 || bytes.equal(arg(args, 1), "--build") == false {
+        return usage(io);
+    }
+    if n == 5 && bytes.equal(arg(args, 3), "--strace") == false {
+        return usage(io);
+    }
+    let build = arg(args, 2);
+    if len(build) == 0 || int_of(build[0]) != '/' || fs_covers(fs, build) == false {
+        return usage(io);
+    }
+    return all(heap, fs, exec, clock, build, io);
+}
+
+fn main(world: World) -> [] int {
+    let Split { io, ffi, fs, heap, args, out, ports, clock, signals, exec, tty, camera, mic, speaker } = split(world);
+    // No foreign code, no network, no signals, no devices: the built tools as programs, and a clock for their deadline.
+    release(ffi);
+    release(out);
+    release(ports);
+    release(signals);
+    release(tty);
+    release(camera);
+    release(mic);
+    release(speaker);
+    var status = 0;
+    borrow mut heap as &!h in {
+        borrow args as &g in {
+            borrow fs as &f in {
+                borrow exec as &x in {
+                    borrow clock as &c in {
+                        borrow mut io as &!i in {
+                            status = body(h, g, f, x, c, i);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    release(heap);
+    release(args);
+    release(fs);
+    release(exec);
+    release(clock);
+    release(io);
+    return status;
+}

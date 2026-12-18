@@ -546,7 +546,7 @@ fn body[&h, &g, &p, &f, &i](heap: &!h Heap, args: &g Args, parsed: &p cli.Parsed
             var content = buffer.empty(heap, 4096);
             var source_ok = true;
             if from_file {
-                let (source, checked2) = path.operand(heap, args, buffer.bytes(rr), cli.value_index(parsed, table, "content-file"), e);
+                let (source, checked2) = path.value(heap, args, buffer.bytes(rr), cli.value_index(parsed, table, "content-file"), cli.text(args, parsed, table, "content-file"), e);
                 e = checked2;
                 borrow source as &sp in {
                     if path.ok(sp) {

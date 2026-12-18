@@ -261,13 +261,13 @@ pub fn root[&h, &g](heap: &!h Heap, args: &g Args, given: &static [byte], at: in
 // Check operand `at` against `root` (normalised, or empty for none) and
 // answer where to open it, for a tool that opens it by its whole name.
 pub fn operand[&h, &g, &r](heap: &!h Heap, args: &g Args, root: &r [byte], at: int, errs: fail.Errors) -> [heap, args] (Resolved, fail.Errors) {
-    return checked(heap, args, root, at, true, errs);
+    return checked(heap, args, root, at, arg(args, at), false, true, errs);
 }
 
 // `operand` for a tool that opens the directory holding it and names it there
 // by its leaf (`place.parent`): the leaf may have two dots together.
 pub fn target[&h, &g, &r](heap: &!h Heap, args: &g Args, root: &r [byte], at: int, errs: fail.Errors) -> [heap, args] (Resolved, fail.Errors) {
-    return checked(heap, args, root, at, false, errs);
+    return checked(heap, args, root, at, arg(args, at), false, false, errs);
 }
 
 // What of `p`, a normal form, is opened by name: all of it, or (`whole` false)
@@ -280,9 +280,8 @@ fn opened[&p](p: &p [byte], whole: bool) -> [] &p [byte] {
     return p[0..end];
 }
 
-fn checked[&h, &g, &r](heap: &!h Heap, args: &g Args, root: &r [byte], at: int, whole: bool, errs: fail.Errors) -> [heap, args] (Resolved, fail.Errors) {
+fn checked[&h, &g, &r, &x](heap: &!h Heap, args: &g Args, root: &r [byte], at: int, given: &x [byte], joined: bool, whole: bool, errs: fail.Errors) -> [heap, args] (Resolved, fail.Errors) {
     var e = errs;
-    let given = arg(args, at);
     if len(given) == 0 {
         e = path_error(heap, e, args, "path.empty", "the path is empty", "name a path; an empty argument names nothing", at, "");
         return (refused(heap), e);
@@ -312,7 +311,11 @@ fn checked[&h, &g, &r](heap: &!h Heap, args: &g Args, root: &r [byte], at: int, 
         }
         buffer.drop(heap, resolved);
         borrow suggestion as &s in {
-            e = path_error(heap, e, args, "path.dotdot", "the path has a `..` component", "name the file without `..`: run the tool in the directory that holds it, or give --root DIR and name the file relative to DIR (the tool does not resolve `..`, because a symlink makes `a/link/../b` something other than `a/b`)", at, buffer.bytes(s));
+            if joined {
+                e = path_error(heap, e, args, "path.dotdot", "the path has a `..` component", "name the file without `..`: run the tool in the directory that holds it, or give --root DIR and name the file relative to DIR (the tool does not resolve `..`, because a symlink makes `a/link/../b` something other than `a/b`)", at, "");
+            } else {
+                e = path_error(heap, e, args, "path.dotdot", "the path has a `..` component", "name the file without `..`: run the tool in the directory that holds it, or give --root DIR and name the file relative to DIR (the tool does not resolve `..`, because a symlink makes `a/link/../b` something other than `a/b`)", at, buffer.bytes(s));
+            }
         }
         buffer.drop(heap, suggestion);
         return (refused(heap), e);
@@ -360,7 +363,11 @@ fn checked[&h, &g, &r](heap: &!h Heap, args: &g Args, root: &r [byte], at: int, 
         buffer.drop(heap, norm);
         if below >= 0 {
             borrow suggestion as &s in {
-                e = path_error(heap, e, args, "path.absolute", "the path is absolute, and paths are relative to --root", "write it relative to --root", at, buffer.bytes(s));
+                if joined {
+                    e = path_error(heap, e, args, "path.absolute", "the path is absolute, and paths are relative to --root", "write it relative to --root", at, "");
+                } else {
+                    e = path_error(heap, e, args, "path.absolute", "the path is absolute, and paths are relative to --root", "write it relative to --root", at, buffer.bytes(s));
+                }
             }
         } else {
             e = path_error(heap, e, args, "path.outside-root", "the path is not under --root", "name a path inside --root", at, "");
@@ -415,4 +422,9 @@ pub fn baked[&h, &g](heap: &!h Heap, args: &g Args, baked: &static [byte], given
     var out = buffer.empty(heap, len(baked));
     out = buffer.append(heap, out, baked);
     return (out, e);
+}
+
+// `operand` for a value given inside its own argument (`--flag=VALUE`): `text` is the value, a slice of argument `at`.
+pub fn value[&h, &g, &r, &x](heap: &!h Heap, args: &g Args, root: &r [byte], at: int, text: &x [byte], errs: fail.Errors) -> [heap, args] (Resolved, fail.Errors) {
+    return checked(heap, args, root, at, text, true, true, errs);
 }

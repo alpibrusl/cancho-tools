@@ -1,0 +1,151 @@
+edition 12;
+module tests.write_content_equals;
+
+import std.buffer;
+import std.bytes;
+import std.io;
+import dev.devio;
+import dev.devtool;
+import dev.judge;
+import dev.race;
+
+// `tests/conformance/write_content_equals` -- `write --content-file=PATH` reads the file the flag names, as the spaced
+// spelling `--content-file PATH` does (issue 175). The built tool is run as a process and judged from outside: its exit
+// status, the JSON it prints and the bytes of the files it writes.
+//
+//     build/dev/write_content_equals --build "$PWD/build"
+//
+// Three cases in a scratch directory beneath the build directory: the joined spelling with --root, the joined spelling
+// without it, and a missing content file named with the joined spelling, which is io.not-found with the path as the
+// caller wrote it (`nope.txt`), not the whole argument. Exit: 0 no case failed; 1 one did; 2 bad usage.
+//
+// Every program of tests/conformance takes `--build DIR`; this one does not take `--strace`.
+
+// The scratch directory, beneath the build directory: made before the cases and removed after them.
+fn scratch() -> [] &static [byte] {
+    return "write-content-equals";
+}
+
+fn all[&h, &f, &x, &c, &g, &i](heap: &!h Heap, fs: &f Fs(""), exec: &x Exec(""), clock: &c Clock, build: &g [byte], io: &!i Io) -> [heap, fs_read(""), exec(""), clock, poll, dir_read, dir_write, file_write, file_read, io_write, err_write] int {
+    match open_dir(fs, build) {
+        DirOpened::Failed(errno) => {
+            devtool.err_line(io, "write_content_equals", build, " cannot be opened");
+            return 1;
+        }
+        DirOpened::Ok(opened) => {
+            var held = opened;
+            var failed = 0;
+            var why = buffer.empty(heap, 256);
+            borrow held as &w in {
+                devio.remove_tree(heap, w, scratch());
+                match race.made(w, scratch()) {
+                    DirOpened::Failed(errno) => {
+                        why = judge.check(heap, why, false, "the scratch directory could not be made");
+                    }
+                    DirOpened::Ok(made) => {
+                        var dir = made;
+                        borrow dir as &d in {
+                            let made_src = judge.make(d, "content.txt", "first line\n");
+                            why = judge.check(heap, why, made_src == 0, "content.txt could not be written");
+
+                            // Case 1: the joined spelling, with --root.
+                            let (c1, o1) = race.tool(heap, exec, clock, w, build, "write", "--root\nwrite-content-equals\n--create\n--content-file=content.txt\njoined.txt", "");
+                            borrow o1 as &r1 in {
+                                why = judge.check(heap, why, c1 == 0, "--content-file=PATH with --root: the exit status is not 0");
+                            }
+                            buffer.drop(heap, o1);
+                            let ok1 = judge.holds(heap, d, "joined.txt", "first line\n");
+                            why = judge.check(heap, why, ok1, "--content-file=PATH with --root: joined.txt does not hold the bytes of content.txt");
+
+                            // Case 2: the joined spelling, without --root.
+                            let (c2, o2) = race.tool(heap, exec, clock, d, build, "write", "--create\n--content-file=content.txt\njoined2.txt", "");
+                            borrow o2 as &r2 in {
+                                why = judge.check(heap, why, c2 == 0, "--content-file=PATH without --root: the exit status is not 0");
+                            }
+                            buffer.drop(heap, o2);
+                            let ok2 = judge.holds(heap, d, "joined2.txt", "first line\n");
+                            why = judge.check(heap, why, ok2, "--content-file=PATH without --root: joined2.txt does not hold the bytes of content.txt");
+
+                            // Case 3: a missing content file named with the joined spelling.
+                            let (c3, o3) = race.tool(heap, exec, clock, d, build, "write", "--create\n--content-file=nope.txt\nmissing.txt", "");
+                            borrow o3 as &r3 in {
+                                why = judge.check(heap, why, race.holds(buffer.bytes(r3), "\"rule\":\"io.not-found\""), "--content-file=nope.txt: the rule is not io.not-found");
+                                why = judge.check(heap, why, race.holds(buffer.bytes(r3), "\"path\":\"nope.txt\""), "--content-file=nope.txt: detail.path is not nope.txt");
+                            }
+                            buffer.drop(heap, o3);
+                            why = judge.check(heap, why, c3 == 3, "--content-file=nope.txt: the exit status is not 3");
+                            let ok3 = judge.absent(d, "missing.txt");
+                            why = judge.check(heap, why, ok3, "--content-file=nope.txt: missing.txt was written");
+                        }
+                        dir_close(dir);
+                    }
+                }
+                devio.remove_tree(heap, w, scratch());
+            }
+            dir_close(held);
+            borrow why as &y in {
+                if judge.size_of(y) == 0 {
+                    io.write_all(io, "write_content_equals: ok\n");
+                    failed = 0;
+                } else {
+                    io.write_all(io, buffer.bytes(y));
+                    io.write_all(io, "write_content_equals: FAILED\n");
+                    failed = 1;
+                }
+            }
+            buffer.drop(heap, why);
+            return failed;
+        }
+    }
+}
+
+fn usage[&i](io: &!i Io) -> [err_write] int {
+    io.error_all(io, "usage: write_content_equals --build /abs/path/to/build   (run in the repository's root)\n");
+    return 2;
+}
+
+fn body[&h, &g, &f, &x, &c, &i](heap: &!h Heap, args: &g Args, fs: &f Fs(""), exec: &x Exec(""), clock: &c Clock, io: &!i Io) -> [heap, args, fs_read(""), exec(""), clock, poll, dir_read, dir_write, file_write, file_read, io_write, err_write] int {
+    let n = arg_count(args);
+    if n != 3 || bytes.equal(arg(args, 1), "--build") == false {
+        return usage(io);
+    }
+    let build = arg(args, 2);
+    if len(build) == 0 || int_of(build[0]) != '/' || fs_covers(fs, build) == false {
+        return usage(io);
+    }
+    return all(heap, fs, exec, clock, build, io);
+}
+
+fn main(world: World) -> [] int {
+    let Split { io, ffi, fs, heap, args, out, ports, clock, signals, exec, tty, camera, mic, speaker } = split(world);
+    // No foreign code, no network, no signals, no devices: the built tools as programs, and a clock for their deadline.
+    release(ffi);
+    release(out);
+    release(ports);
+    release(signals);
+    release(tty);
+    release(camera);
+    release(mic);
+    release(speaker);
+    var status = 0;
+    borrow mut heap as &!h in {
+        borrow args as &g in {
+            borrow fs as &f in {
+                borrow exec as &x in {
+                    borrow clock as &c in {
+                        borrow mut io as &!i in {
+                            status = body(h, g, f, x, c, i);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    release(heap);
+    release(args);
+    release(fs);
+    release(exec);
+    release(clock);
+    release(io);
+    return status;
+}

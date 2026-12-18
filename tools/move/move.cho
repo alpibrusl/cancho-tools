@@ -378,7 +378,7 @@ fn apply[&h, &g, &p, &f, &s, &t, &q, &z](heap: &!h Heap, args: &g Args, parsed: 
 // `ENAMETOOLONG` (36), but cancho's `dir_open_append` refuses a name over 255 bytes itself, with `EINVAL` (22);
 // the name here is the tool's own (`<name>.cancho-lock`), so neither can mean anything else.
 fn name_too_long[&h, &q](heap: &!h Heap, e: fail.Errors, shown_path: &q [byte]) -> [heap] fail.Errors {
-    return fail.simple(heap, e, "path.too-long", "the name is too long to lock: this tool moves names of up to 243 bytes", "rename it with a shell, or give it a shorter name first", "path", shown_path);
+    return fail.simple(heap, e, "path.too-long", "the name, or the tombstone --remove gives it (18 bytes longer), is too long to lock: move takes names of up to 243 bytes, --remove names of up to 225", "rename it with a shell, or give it a shorter name first", "path", shown_path);
 }
 
 fn conflict_locked[&h, &q](heap: &!h Heap, e: fail.Errors, shown_path: &q [byte]) -> [heap] fail.Errors {
